@@ -54,6 +54,47 @@ $('#browser-check').addEventListener('click', async () => {
   finally { checkingBrowser = false; controls(); }
 });
 
+const drawer = $('#settings-drawer');
+const drawerOverlay = $('#settings-overlay');
+const settingsToggle = $('#settings-toggle');
+const settingsClose = $('#settings-close');
+let drawerReturnFocus = null;
+function setSettingsOpen(open) {
+  drawer.classList.toggle('open', open);
+  drawerOverlay.classList.toggle('open', open);
+  document.body.classList.toggle('drawer-open', open);
+  drawer.setAttribute('aria-hidden', String(!open));
+  drawer.inert = !open;
+  settingsToggle.setAttribute('aria-expanded', String(open));
+  if (open) {
+    drawerReturnFocus = document.activeElement;
+    drawer.focus();
+  } else {
+    const target = drawerReturnFocus;
+    drawerReturnFocus = null;
+    if (target && target !== document.body && document.contains(target) && !target.disabled) target.focus();
+    else settingsToggle.focus();
+  }
+}
+drawer.inert = true;
+settingsToggle.addEventListener('click', () => setSettingsOpen(!drawer.classList.contains('open')));
+settingsClose.addEventListener('click', () => setSettingsOpen(false));
+drawerOverlay.addEventListener('click', () => setSettingsOpen(false));
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && drawer.classList.contains('open')) { event.preventDefault(); setSettingsOpen(false); }
+});
+drawer.addEventListener('keydown', (event) => {
+  if (event.key !== 'Tab') return;
+  const focusable = [...drawer.querySelectorAll('button, input, select, summary, a[href]')].filter((el) => !el.disabled && (el.checkVisibility ? el.checkVisibility({ checkVisibilityCSS: true }) : el.offsetParent !== null));
+  if (!focusable.length) return;
+  const first = focusable[0];
+  const last = focusable[focusable.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey && (active === first || active === drawer)) { event.preventDefault(); last.focus(); }
+  else if (!event.shiftKey && active === last) { event.preventDefault(); first.focus(); }
+  else if (!drawer.contains(active)) { event.preventDefault(); first.focus(); }
+});
+
 function cacheLogin() {
   try {
     const username = $('#login-username').value;
@@ -104,6 +145,9 @@ function controls() {
   const busy = !connected || pending || checkingBrowser || run?.status === 'running';
   document.body.classList.toggle('busy', busy);
   document.querySelectorAll('button, input, select').forEach((item) => { item.disabled = busy; });
+  // The settings drawer stays reachable while a task runs; only its inputs are locked.
+  $('#settings-toggle').disabled = false;
+  $('#settings-close').disabled = false;
   $('#download').disabled = busy || !run;
   $('#browser-port').disabled = busy || $('#browser-mode').value === 'profile';
   $('#browser-check').disabled = busy || $('#browser-mode').value === 'profile';
