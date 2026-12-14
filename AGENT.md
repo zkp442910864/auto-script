@@ -7,7 +7,7 @@
 - 根目录 `npm start` 启动 `web/server.js`，默认地址 `http://127.0.0.1:3000`；`PORT` 可改端口。Web 只用 Node 内置模块，不需要打包。
 - `npm run setup` 安装两套自动化脚本的依赖，需要本机 Google Chrome。`npm test` 运行控制台集成测试；`npm run dev` 监视服务文件变化，开发时请勿在业务任务运行中重启。
 - 前端在 `web/public/`，使用原生 HTML、CSS、JavaScript。界面为中文，保持桌面和移动端可用。
-- `POST /api/run` 接收 `{task: 'shipping'|'packing', mode: 'probe'|'dry'|'auto', options: {...}}`。参数允许数值型 `maxRounds`、`slowMo`、`fill` / `boxes`，以及 `browserMode: auto|profile`、1024–65535 整数 `browserPort`，装箱固定复用 `shipping-auto/.pw-profile`，无需登录配置选项。不得提供任意命令、脚本路径或 shell 执行入口。
+- `POST /api/run` 接收 `{task: 'shipping'|'packing', mode: 'probe'|'dry'|'minimal'|'auto', options: {...}}`。参数允许数值型 `maxRounds`、`slowMo`、`fill` / `boxes`，布尔型 `regularStock` / `overseasStock`（仅 `shipping`，控制台默认勾选，分别透传 `--regular-stock` / `--overseas-stock`），布尔型 `printPackLabels`（仅 `packing`，控制台默认勾选，透传 `--print-pack-labels`），以及 `browserMode: auto|profile`、1024–65535 整数 `browserPort`，装箱固定复用 `shipping-auto/.pw-profile`，无需登录配置选项。不得提供任意命令、脚本路径或 shell 执行入口。
 - `GET /api/events` 为 SSE，`state` 事件同步当前任务和日志缓冲，`log` 事件推送 stdout / stderr；带心跳和自动重连。`GET /api/state` 提供同一状态。`instance` / `revision` 用于避免旧响应覆盖新状态。
 - `GET /api/shots` 枚举允许目录的 PNG，`GET /api/shots/:task/:file` 返回原图；不向浏览器提供可执行的 `probe.html`。`GET /api/log` 下载最新任务完整日志。
 
@@ -17,13 +17,18 @@
 2. 必须等子进程 `close`（输出流结束）后释放锁，而不是读到“结束”日志就解锁。失败启动、非零退出码和信号终止也必须恢复状态。
 3. 只能使用 `process.execPath` 与参数数组、固定任务目录启动脚本，`shell: false`。验证参数范围；保持仅本机访问和同源写入限制。
 4. 前端用 `textContent` 展示外部日志、文件名和错误，避免当作 HTML 执行。内存日志有上限，完整输出追加到 `.web-runs/*.log`。
-5. 快照映射到 `probe`；测试映射到 `--dry --debug` 且 UI 固定 1 轮；正式执行才允许真实业务提交。注意装箱 probe 会打开抽屉、勾选行，不是完全无交互。
+5. 四级执行梯度：快照映射到 `probe`（只读探测，注意装箱 probe 会打开抽屉、勾选行，不是完全无交互）；测试映射到 `--dry --debug` 且 UI 固定 1 轮（不真实提交）；最小执行映射到 `--minimal` 且后端强制 `--max-rounds=1`（每个步骤仅选 1 条可操作数据真实跑通）；正式执行批量真实提交。
 6. Web 发货任务带 `--close-browser`，独立模式确保执行结束释放浏览器和登录目录；连接用户浏览器时仅 `browser.close()` 断开 CDP，禁止关闭用户默认 context；保留原始 CLI 默认留窗行为。装箱默认关闭窗口。服务关闭时向当前子进程发送 SIGTERM。
 7. 退出码 0 不等同于业务处理成功。原有脚本遇到保护性中止可能正常退出，页面要提示查看业务日志。
 
 ## 修改与验证
 
 优先复用现有脚本，不把业务页面自动化逻辑复制到 Web。修改调度、日志或互斥逻辑时运行 `npm test`。浏览器联调使用模拟子进程或本地静态页面；未经用户明确要求，不为测试运行真实发货任务。不要删除 `.pw-profile/`，里面保存本机登录态；不要将登录目录、业务截图和运行日志提交到版本库。
+
+- **常规 / 海外备货前置步骤**：`shipping-auto/index.js` 勾选前置步骤 01（`--regular-stock`）或前置步骤 02（`--overseas-stock`）时，先访问 `https://agentseller.temu.com/stock/fully-mgt/order-manage` 在对应标签「待发货」下批量加入发货台（`--minimal` 仅选 1 条可加入发货台的数据且不翻页），完成后再跳转发货台 `https://seller.kuajingmaihuo.com/main/order-manager/shipping-desk` 走现有流程。
+- **装箱批量打印打包标签前置步骤**：`packing-auto/index.js` 勾选前置步骤 01（`--print-pack-labels`）时，先在发货单列表勾选数据（`--minimal` 仅勾第 1 条且不翻页，其余全选）→ 点「批量打印商品打包标签」→ 打印顺序弹窗点「继续打印」→ 二次确认气泡点「确认」（`--dry` 截图后点「取消」跳过提交），完成后再进入现有装箱发货循环。
+- **后端改动重启与跨会话探活**：`web/public/` 静态页面刷新即生效；修改 `web/server.js` 后旧进程会忽略新参数校验与透传。确认无任务运行后重启服务，禁止用 `nohup ... &`（命令会话结束会被回收），须用脱离会话的 Node 子进程 `spawn(process.execPath, ['web/server.js'], { detached: true, stdio: 'ignore' })` + `child.unref()` 启动，并在**下一条独立命令**中用 `lsof` + `curl /api/state`（或发一次参数校验请求）确认进程持续存活且新版生效。
+- **离线 Playwright 测试隔离**：编写或运行本地离线 Playwright 测试（如 `shipping-auto/test-regular-stock.js`）时，必须将 `CFG.shotDir` 重定向到 `os.tmpdir()` 临时目录并在 `finally` 中清理，禁止向真实 `shots/` 目录写入测试截图。
 
 本目录已有 `AGENT.md`，在默认大小写不敏感的 macOS 文件系统中与 `agent.md` 为同一文件，统一维护本文件。
 

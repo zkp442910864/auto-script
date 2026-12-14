@@ -57,7 +57,14 @@ test('各模式映射为固定 Node 脚本，参数不通过 shell', () => {
   assert.ok(!taskCommand({ task: 'shipping', mode: 'manual', options: { overseasStock: true } }).args.includes('--overseas-stock'));
   const bothArgs = taskCommand({ task: 'shipping', mode: 'auto', options: { regularStock: true, overseasStock: true } }).args;
   assert.ok(bothArgs.includes('--regular-stock') && bothArgs.includes('--overseas-stock'));
-  for (const body of [null, { task: '__proto__', mode: 'auto' }, { task: 'shipping', mode: 'constructor' }, { task: 'packing', mode: 'auto', options: { boxes: '1; rm' } }, { task: 'shipping', mode: 'auto', options: { maxRounds: 0 } }, { task: 'shipping', mode: 'auto', options: { regularStock: 'yes' } }, { task: 'shipping', mode: 'auto', options: { overseasStock: 1 } }, { task: 'shipping', mode: 'auto', options: [] }]) {
+  assert.ok(taskCommand({ task: 'packing', mode: 'auto', options: { printPackLabels: true } }).args.includes('--print-pack-labels'));
+  assert.ok(taskCommand({ task: 'packing', mode: 'dry', options: { printPackLabels: true } }).args.includes('--print-pack-labels'));
+  assert.ok(taskCommand({ task: 'packing', mode: 'minimal', options: { printPackLabels: true } }).args.includes('--print-pack-labels'));
+  assert.ok(taskCommand({ task: 'packing', mode: 'probe', options: { printPackLabels: true } }).args.includes('--print-pack-labels'));
+  assert.ok(!taskCommand({ task: 'packing', mode: 'auto', options: { printPackLabels: false } }).args.includes('--print-pack-labels'));
+  assert.ok(!taskCommand({ task: 'packing', mode: 'auto' }).args.includes('--print-pack-labels'));
+  assert.ok(!taskCommand({ task: 'packing', mode: 'manual', options: { printPackLabels: true } }).args.includes('--print-pack-labels'));
+  for (const body of [null, { task: '__proto__', mode: 'auto' }, { task: 'shipping', mode: 'constructor' }, { task: 'packing', mode: 'auto', options: { boxes: '1; rm' } }, { task: 'packing', mode: 'auto', options: { printPackLabels: 'yes' } }, { task: 'shipping', mode: 'auto', options: { maxRounds: 0 } }, { task: 'shipping', mode: 'auto', options: { regularStock: 'yes' } }, { task: 'shipping', mode: 'auto', options: { overseasStock: 1 } }, { task: 'shipping', mode: 'auto', options: [] }]) {
     assert.throws(() => taskCommand(body));
   }
 });

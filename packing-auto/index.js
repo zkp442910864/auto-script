@@ -27,6 +27,7 @@
  *   --boxes=1          发货总箱/包数，默认 1
  *   --max-rounds=200   最多处理多少单
  *   --slowmo=120       每步延迟（毫秒），页面卡就调大
+ *   --print-pack-labels 先执行前置步骤 01：批量打印商品打包标签，完成后再走装箱发货流程
  *   --minimal          最小执行路线：仅处理 1 条发货单跑通流程
  *   --profile=<dir>    Chrome 配置目录，默认 ../shipping-auto/.pw-profile
  *   --browser=auto --browser-port=9222  优先连接本机用户 Chrome，失败回退原方式
@@ -82,6 +83,7 @@ const CFG = {
   maxRounds: Number(flagVal('max-rounds') || process.env.MAX_ROUNDS || 200),
   slowMo: Number(flagVal('slowmo') || process.env.SLOWMO || 120),
   cdp: flagVal('cdp') || process.env.CDP || '',
+  printPackLabels: hasFlag('print-pack-labels') || process.env.PRINT_PACK_LABELS === '1',
   dry: hasFlag('dry') || process.env.DRY === '1',
   minimal: hasFlag('minimal') || process.env.MINIMAL === '1',
   debug: hasFlag('debug') || process.env.DEBUG === '1',
@@ -101,6 +103,7 @@ const SEL = {
   drawerFooter: '[class*="footer"] [data-testid="beast-core-button"]',
   confirmShip: 'button[data-tracking-id="KJ_BATCH_SHIP_CONFIRM_BTN"]',
   batchPack: 'button[data-tracking-id="R2Lild75FOBx_5nw"]',
+  batchPrintPackLabel: 'button[data-tracking-id="zF67D7tXzHFDqtgY"]',
   boxNum: '#expressPackageNum',
   warehouse: '#deliveryAddressId',
   company: '#expressCompanyId',
@@ -145,6 +148,15 @@ async function shot(page, name) {
 async function firstVisible(locator) {
   const n = await locator.count().catch(() => 0);
   for (let i = 0; i < n; i++) {
+    const el = locator.nth(i);
+    if (await el.isVisible().catch(() => false)) return el;
+  }
+  return null;
+}
+
+async function lastVisible(locator) {
+  const n = await locator.count().catch(() => 0);
+  for (let i = n - 1; i >= 0; i--) {
     const el = locator.nth(i);
     if (await el.isVisible().catch(() => false)) return el;
   }
@@ -881,6 +893,301 @@ async function submitDrawer(page, needPickup = true) {
   return false;
 }
 
+/* ------------------------------- 前置步骤 01：批量打印商品打包标签 ------------------------------- */
+
+async function setPackListPageSize(page, size = 100) {
+  const pager = page.locator('ul[data-testid="beast-core-pagination"]').first();
+  if (!(await pager.isVisible().catch(() => false))) return false;
+  const select = pager.locator('[data-testid="beast-core-select"]').first();
+  if (!(await select.isVisible().catch(() => false))) return false;
+
+  const input = select.locator('input[data-testid="beast-core-select-htmlInput"]').first();
+  const current = (await input.inputValue().catch(() => '')).trim();
+  if (current === String(size)) {
+    dlog(`每页条数已是 ${size}`);
+    return true;
+  }
+
+  log(`调整每页条数：${current || '默认'} → ${size}`);
+  const header = select.locator('[data-testid="beast-core-select-header"]').first();
+  await header.scrollIntoViewIfNeeded().catch(() => {});
+  await header.click({ timeout: 5000 });
+  await sleep(300);
+
+  const targetRe = new RegExp(`^\\s*${size}\\s*$`);
+  const optionSelectors = [
+    '[data-testid="beast-core-portal-main"] [role="option"]',
+    '[data-testid="beast-core-portal-main"] li',
+    '[role="option"]',
+    '[class*="ST_item"]',
+    '[class*="ST_option"]',
+  ];
+  let picked = false;
+  for (const sel of optionSelectors) {
+    const opt = await lastVisible(page.locator(sel).filter({ hasText: targetRe }));
+    if (opt) {
+      await opt.click({ timeout: 5000 });
+      picked = true;
+      break;
+    }
+  }
+  if (!picked) {
+    log(`⚠️ 未找到每页 ${size} 条选项，保持当前分页继续处理`);
+    await page.keyboard.press('Escape').catch(() => {});
+    return false;
+  }
+  await settle(page, 1000);
+  const updated = (await input.inputValue().catch(() => '')).trim();
+  dlog(`切换后每页条数：${updated}`);
+  return updated === String(size);
+}
+
+async function selectAllPackRows(page) {
+  let cbx = await firstVisible(
+    page.locator('thead[data-testid="beast-core-table-middle-thead"] th label[data-testid="beast-core-checkbox"]')
+  );
+  if (!cbx) {
+    cbx = await firstVisible(page.locator('thead label[data-testid="beast-core-checkbox"]'));
+  }
+  if (!cbx) return false;
+
+  const checked = (await cbx.getAttribute('data-checked').catch(() => '')) === 'true';
+  if (!checked) {
+    await cbx.scrollIntoViewIfNeeded().catch(() => {});
+    await cbx.click({ timeout: 5000 }).catch(async () => {
+      const icon = cbx.locator('[data-testid="beast-core-checkbox-checkIcon"]').first();
+      await icon.click({ force: true, timeout: 5000 });
+    });
+    await settle(page, 500);
+  }
+  return (await cbx.getAttribute('data-checked').catch(() => '')) === 'true';
+}
+
+async function findBatchPrintPackLabelButton(page) {
+  let btn = await firstVisible(page.locator(SEL.batchPrintPackLabel));
+  if (!btn) {
+    btn = await firstVisible(
+      page.locator('button[data-testid="beast-core-button"]').filter({ hasText: /^批量打印商品打包标签$/ })
+    );
+  }
+  if (!btn) {
+    btn = await firstVisible(page.getByRole('button', { name: '批量打印商品打包标签' }));
+  }
+  if (!btn) return null;
+  const disabled = await btn
+    .evaluate((el) => Boolean(el.disabled) || el.getAttribute('disabled') !== null || /disabled/i.test(el.className || ''))
+    .catch(() => true);
+  return { el: btn, disabled };
+}
+
+async function confirmBatchPrintPackLabelFlow(page, pageNo) {
+  const orderModalLocator = page
+    .locator('[data-testid="beast-core-modal"], [role="dialog"]')
+    .filter({ hasText: /请选择打包标签打印顺序/ });
+  const alreadyPrintedLocator = page
+    .locator('[data-testid="beast-core-modal"], [role="dialog"], [role="alertdialog"], [class*="MDL_outerWrapper"]')
+    .filter({ hasText: /已打印过打包标签|不支持批量打印/ });
+
+  let orderModal = null;
+  let alreadyPrintedModal = null;
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    alreadyPrintedModal = await lastVisible(alreadyPrintedLocator);
+    if (alreadyPrintedModal) break;
+    orderModal = await lastVisible(orderModalLocator);
+    if (orderModal) break;
+    await sleep(200);
+  }
+
+  if (alreadyPrintedModal) {
+    const tipText = (await alreadyPrintedModal.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+    log(`⚠️ 提示不支持批量打印：${tipText.slice(0, 80)} → 点击确认并跳过`);
+    await shot(page, `print-pack-label-already-printed-p${pageNo}`);
+    let okBtn = await firstVisible(
+      alreadyPrintedModal.locator('button[data-testid="beast-core-button"]').filter({ hasText: /^(?:我知道了|确定|确认)$/ })
+    );
+    if (!okBtn) {
+      okBtn = await firstVisible(alreadyPrintedModal.getByRole('button', { name: /^(?:我知道了|确定|确认)$/ }));
+    }
+    if (okBtn) {
+      await okBtn.click({ timeout: 5000 }).catch(() => {});
+      await alreadyPrintedModal.waitFor({ state: 'hidden', timeout: 8000 }).catch(() => {});
+    }
+    await settle(page, 400);
+    return { confirmed: false, skipped: true, dry: CFG.dry };
+  }
+
+  if (!orderModal) {
+    log('⚠️ 点击「批量打印商品打包标签」后未出现打印顺序弹窗');
+    await shot(page, `print-pack-label-no-modal-p${pageNo}`);
+    return { confirmed: false, dry: CFG.dry };
+  }
+
+  const titleText = (await orderModal.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+  const countMatch = titleText.match(/已选\s*\d+\s*个发货单/);
+  log(`打印顺序弹窗已出现：${countMatch ? countMatch[0] : titleText.slice(0, 60)}`);
+  await shot(page, `print-pack-label-order-p${pageNo}`);
+
+  let continueBtn = await firstVisible(orderModal.locator('button[data-tracking-id="-ZfBDfEKlB4oddZ4"]'));
+  if (!continueBtn) {
+    continueBtn = await firstVisible(
+      orderModal.locator('button[data-testid="beast-core-button"]').filter({ hasText: /^继续打印$/ })
+    );
+  }
+  if (!continueBtn) {
+    continueBtn = await firstVisible(orderModal.getByRole('button', { name: '继续打印' }));
+  }
+  if (!continueBtn) {
+    log('✗ 打印顺序弹窗中未找到「继续打印」按钮');
+    await shot(page, `print-pack-label-no-continue-p${pageNo}`);
+    return { confirmed: false, dry: CFG.dry };
+  }
+
+  log('点击「继续打印」');
+  await continueBtn.click({ timeout: 5000 });
+
+  const confirmPop = page
+    .locator('[data-testid="beast-core-portal-main"], [class*="PP_popoverContent"], [data-testid="beast-core-modal"], [role="dialog"]')
+    .filter({ hasText: /确认后包裹商品件数不再支持调整/ })
+    .last();
+  try {
+    await confirmPop.waitFor({ state: 'visible', timeout: 8000 });
+  } catch {
+    log('⚠️ 点击「继续打印」后未出现二次确认弹窗');
+    await shot(page, `print-pack-label-no-confirm-pop-p${pageNo}`);
+    return { confirmed: false, dry: CFG.dry };
+  }
+
+  log('二次确认气泡已出现：确认后包裹商品件数不再支持调整，确认继续？');
+  await shot(page, `print-pack-label-confirm-p${pageNo}`);
+
+  if (CFG.dry) {
+    log('[DRY] 演练模式：跳过点击「确认」，关闭二次确认与打印顺序弹窗');
+    const cancelPopBtn = await firstVisible(
+      confirmPop.locator('button[data-testid="beast-core-button"]').filter({ hasText: /^取消$/ })
+    );
+    if (cancelPopBtn) {
+      await cancelPopBtn.click({ timeout: 5000 }).catch(() => {});
+      await confirmPop.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+    }
+    const cancelModalBtn = await firstVisible(
+      orderModal.locator('button[data-testid="beast-core-button"]').filter({ hasText: /^取消$/ })
+    );
+    if (cancelModalBtn) {
+      await cancelModalBtn.click({ timeout: 5000 }).catch(() => {});
+      await orderModal.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+    }
+    return { confirmed: false, dry: true };
+  }
+
+  let confirmBtn = await firstVisible(
+    confirmPop.locator('button[data-testid="beast-core-button"]').filter({ hasText: /^确认$/ })
+  );
+  if (!confirmBtn) {
+    confirmBtn = await firstVisible(confirmPop.getByRole('button', { name: '确认' }));
+  }
+  if (!confirmBtn) {
+    log('✗ 二次确认气泡中未找到「确认」按钮');
+    await shot(page, `print-pack-label-no-confirm-btn-p${pageNo}`);
+    return { confirmed: false, dry: false };
+  }
+
+  log('点击二次确认「确认」按钮');
+  await confirmBtn.click({ timeout: 5000 });
+  await confirmPop.waitFor({ state: 'hidden', timeout: 15000 }).catch(() => {});
+  await orderModal.waitFor({ state: 'hidden', timeout: 15000 }).catch(() => {});
+  await page.bringToFront().catch(() => {});
+  await settle(page, 1200);
+  const toast = await readToast(page);
+  if (toast) log('  提示：', toast);
+  return { confirmed: true, dry: false };
+}
+
+async function processBatchPrintPackLabels(page) {
+  log('\n========== 前置步骤 01：批量打印商品打包标签 ==========');
+  await ensureListPage(page);
+  await settle(page, 900);
+
+  const empty0 = await firstVisible(page.getByText(/暂无数据|暂无待|没有数据/));
+  const rows0 = await collectRows(page);
+  if (empty0 || !rows0.length) {
+    log('列表无待装箱发货单，跳过前置步骤 01');
+    return { processedPages: 0, confirmedPages: 0 };
+  }
+
+  if (!CFG.minimal) {
+    await setPackListPageSize(page, 100);
+  }
+
+  let processedPages = 0;
+  let confirmedPages = 0;
+  const maxPages = CFG.minimal ? 1 : 20;
+
+  for (let pageNo = 1; pageNo <= maxPages; pageNo++) {
+    const empty = await firstVisible(page.getByText(/暂无数据|暂无待|没有数据/));
+    const rows = await collectRows(page);
+    if (empty || !rows.length) {
+      log(`第 ${pageNo} 页无数据，结束批量打印商品打包标签`);
+      break;
+    }
+
+    processedPages++;
+    await clearSelection(page);
+
+    let selected = false;
+    if (CFG.minimal) {
+      const target = rows[0];
+      selected = await selectRow(page, target);
+      if (selected) {
+        log(`[最小执行] 已勾选第 1 条发货单：${target.fh}${target.wb ? ' / ' + target.wb : ''}`);
+      }
+    } else {
+      selected = await selectAllPackRows(page);
+    }
+
+    if (!selected) {
+      log(`第 ${pageNo} 页未能勾选发货单，停止前置步骤 01`);
+      await shot(page, `print-pack-label-no-select-p${pageNo}`);
+      break;
+    }
+    await shot(page, `print-pack-label-selected-p${pageNo}`);
+
+    const btn = await findBatchPrintPackLabelButton(page);
+    if (!btn) {
+      log(`⚠️ 第 ${pageNo} 页未找到「批量打印商品打包标签」按钮`);
+      await shot(page, `print-pack-label-no-btn-p${pageNo}`);
+      break;
+    }
+
+    if (btn.disabled) {
+      log(`第 ${pageNo} 页「批量打印商品打包标签」不可用，跳过本页`);
+    } else {
+      log(`第 ${pageNo} 页点击「批量打印商品打包标签」`);
+      await btn.el.scrollIntoViewIfNeeded().catch(() => {});
+      await btn.el.click({ timeout: 5000 });
+      const res = await confirmBatchPrintPackLabelFlow(page, pageNo);
+      if (res.confirmed) confirmedPages++;
+      if (res.dry || CFG.minimal) break;
+    }
+
+    if (CFG.minimal) break;
+
+    const nextBtn = page.locator('li[data-testid="beast-core-pagination-next"]').first();
+    if (!(await nextBtn.isVisible().catch(() => false))) break;
+    const nextDisabled = await nextBtn
+      .evaluate((el) => /disabled/i.test(el.className || '') || el.getAttribute('aria-disabled') === 'true')
+      .catch(() => true);
+    if (nextDisabled) break;
+
+    log(`翻到发货单列表第 ${pageNo + 1} 页`);
+    await nextBtn.click({ timeout: 5000 });
+    await settle(page, 1000);
+  }
+
+  log(`✅ 前置步骤 01：批量打印商品打包标签 完成（检查 ${processedPages} 页，确认打印 ${confirmedPages} 页），准备进入装箱发货流程`);
+  return { processedPages, confirmedPages };
+}
+
 /* ------------------------------- 探测模式 ------------------------------- */
 
 async function probe(page) {
@@ -888,6 +1195,11 @@ async function probe(page) {
   await ensureListPage(page);
   await settle(page, 1500);
   await shot(page, 'probe-list');
+
+  if (CFG.printPackLabels) {
+    const printBtn = await findBatchPrintPackLabelButton(page);
+    log(`前置步骤 01 探测：「批量打印商品打包标签」按钮=${printBtn ? (printBtn.disabled ? '禁用' : '可用') : '未找到'}`);
+  }
 
   await clearSelection(page);
   const rows = await collectRows(page);
@@ -1126,6 +1438,9 @@ async function main() {
       await probe(page);
       return;
     }
+    if (CFG.printPackLabels) {
+      await processBatchPrintPackLabels(page);
+    }
     await runLoop(page);
   } finally {
     // 默认收工关浏览器，脚本能正常退出；要看现场就加 --keep-open
@@ -1223,4 +1538,9 @@ module.exports = {
   setPickupNearest,
   submitDrawer,
   settle,
+  setPackListPageSize,
+  selectAllPackRows,
+  findBatchPrintPackLabelButton,
+  confirmBatchPrintPackLabelFlow,
+  processBatchPrintPackLabels,
 };

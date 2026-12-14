@@ -65,6 +65,10 @@ function taskCommand(input) {
   }
   if (task.id === 'packing') {
     number('boxes', 1, 1, 100000, 'boxes');
+    if (options.printPackLabels !== undefined && typeof options.printPackLabels !== 'boolean') {
+      throw new Error('printPackLabels 必须是布尔值');
+    }
+    if (options.printPackLabels === true) args.push('--print-pack-labels');
     args.push(`--profile=${path.join(ROOT, 'shipping-auto', '.pw-profile')}`);
   }
   if (input.mode === 'manual') {
