@@ -12,6 +12,7 @@ const LOGIN_TASK = { id: 'login', name: '登录与前置准备', directory: 'log
 const TASKS = [
   { id: 'shipping', name: '创建发货单', directory: 'shipping-auto', description: '修改实际发货数，按仓库分组创建发货单。' },
   { id: 'packing', name: '装箱发货', directory: 'packing-auto', description: '填写箱数、预约取货时间，逐单确认发货。' },
+  { id: 'all', name: '一键全流程', directory: 'shared', description: '依次执行创建发货单与装箱发货。' },
 ];
 const MODES = { probe: '快照', dry: '测试演练', minimal: '最小执行', auto: '正式执行', manual: '主动快照', login: '登录 / 打开页面' };
 const MAX_LOG_CHARS = 600000;
@@ -23,17 +24,21 @@ function taskCommand(input) {
   const options = input.options ?? {};
   if (!options || typeof options !== 'object' || Array.isArray(options)) throw new Error('执行参数格式错误');
   const browser = browserOptions(options);
+  const username = options.username ?? '';
+  const password = options.password ?? '';
+  if (typeof username !== 'string' || typeof password !== 'string' || username.length > 256 || password.length > 1024) throw new Error('账号或密码格式错误');
+  if (Boolean(username.trim()) !== Boolean(password)) throw new Error('请同时填写账号和密码，或使用已保存的登录信息');
+  if (options.acceptAgreement !== undefined && typeof options.acceptAgreement !== 'boolean') throw new Error('登录协议授权必须是布尔值');
+  const credentials = { username: username.trim(), password, acceptAgreement: options.acceptAgreement === true };
   if (task.id === 'login') {
     if (options.profile !== undefined && options.profile !== 'shipping') throw new Error('登录统一使用共享 Chrome 配置，无需选择');
     const profile = 'shipping';
-    const username = options.username ?? '';
-    const password = options.password ?? '';
-    if (typeof username !== 'string' || typeof password !== 'string' || username.length > 256 || password.length > 1024) throw new Error('账号或密码格式错误');
-    if (Boolean(username.trim()) !== Boolean(password)) throw new Error('请同时填写账号和密码，或使用已保存的登录信息');
-    if (options.acceptAgreement !== undefined && typeof options.acceptAgreement !== 'boolean') throw new Error('登录协议授权必须是布尔值');
-    return { task, args: ['index.js'], cwd: path.join(ROOT, task.directory), credentials: { username: username.trim(), password, acceptAgreement: options.acceptAgreement === true }, profile, browser };
+    return { task, args: ['index.js'], cwd: path.join(ROOT, task.directory), credentials, profile, browser };
   }
-  const args = ['index.js'];
+  if (task.id === 'all' && !['dry', 'minimal', 'auto'].includes(input.mode)) {
+    throw new Error('一键全流程仅支持测试演练、最小执行和正式执行');
+  }
+  const args = [task.id === 'all' ? 'run-all.js' : 'index.js'];
   if (task.id === 'shipping') args.push('--close-browser');
   if (input.mode === 'probe') args.push('probe');
   if (input.mode === 'dry') args.push('--dry', '--debug');
@@ -52,7 +57,7 @@ function taskCommand(input) {
     number('maxRounds', input.mode === 'auto' ? 200 : 1, 1, 10000, 'max-rounds');
   }
   number('slowMo', 120, 0, 10000, 'slowmo');
-  if (task.id === 'shipping') {
+  if (task.id === 'shipping' || task.id === 'all') {
     number('fill', 99999, 1, 99999999, 'fill');
     if (options.regularStock !== undefined && typeof options.regularStock !== 'boolean') {
       throw new Error('regularStock 必须是布尔值');
@@ -63,19 +68,19 @@ function taskCommand(input) {
     }
     if (options.overseasStock === true) args.push('--overseas-stock');
   }
-  if (task.id === 'packing') {
+  if (task.id === 'packing' || task.id === 'all') {
     number('boxes', 1, 1, 100000, 'boxes');
     if (options.printPackLabels !== undefined && typeof options.printPackLabels !== 'boolean') {
       throw new Error('printPackLabels 必须是布尔值');
     }
     if (options.printPackLabels === true) args.push('--print-pack-labels');
-    args.push(`--profile=${path.join(ROOT, 'shipping-auto', '.pw-profile')}`);
+    if (task.id === 'packing') args.push(`--profile=${path.join(ROOT, 'shipping-auto', '.pw-profile')}`);
   }
   if (input.mode === 'manual') {
     args.splice(0, args.length, path.join(__dirname, 'manual-snapshot.js'), task.id);
     if (task.id === 'packing') args.push('--reuse');
   }
-  return { task, args, cwd: path.join(ROOT, task.directory), browser };
+  return { task, args, cwd: path.join(ROOT, task.directory), ...(input.mode !== 'manual' ? { credentials } : {}), browser };
 }
 
 function createApp({ spawnProcess = spawn, runDir = path.join(ROOT, '.web-runs'), profileRoot = ROOT, checkBrowser = discoverBrowser } = {}) {
@@ -321,16 +326,16 @@ function createApp({ spawnProcess = spawn, runDir = path.join(ROOT, '.web-runs')
           // Never run a shell or accept a user-supplied executable/argument string.
           child = spawnProcess(process.execPath, command.args, {
             cwd: command.cwd,
-            env: { ...process.env, AUTO_COMPLIANCE_FILE: compliancePath, DRY: current.mode === 'dry' ? '1' : '0', DEBUG: current.mode === 'dry' ? '1' : '0', CDP: '', PROFILE: '', AUTO_BROWSER_MODE: command.browser.browserMode, AUTO_BROWSER_PORT: String(command.browser.browserPort), FORCE_COLOR: '0', NO_COLOR: '1' },
+            env: { ...process.env, AUTO_COMPLIANCE_FILE: compliancePath, DRY: current.mode === 'dry' ? '1' : '0', DEBUG: current.mode === 'dry' ? '1' : '0', CDP: '', PROFILE: '', AUTO_BROWSER_MODE: command.browser.browserMode, AUTO_BROWSER_PORT: String(command.browser.browserPort), AUTO_BROWSER_HEADLESS: command.browser.headless && current.mode !== 'login' && current.mode !== 'manual' ? '1' : '0', AUTO_BROWSER_ZOOM: String(command.browser.defaultZoom), FORCE_COLOR: '0', NO_COLOR: '1' },
             stdio: ['ignore', 'pipe', 'pipe', 'ipc'], shell: false,
           });
           child.on('message', (message) => {
             if (!message || typeof message !== 'object') return;
             if (message.type === 'browser-session' && ['attached', 'profile'].includes(message.mode)) {
-              current.browser = { mode: message.mode, fallbackReason: typeof message.fallbackReason === 'string' ? message.fallbackReason.slice(0, 200) : '' };
+              current.browser = { mode: message.mode, ...(typeof message.headless === 'boolean' ? { headless: message.headless } : {}), fallbackReason: typeof message.fallbackReason === 'string' ? message.fallbackReason.slice(0, 200) : '' };
               revision++; broadcast('state', state());
             }
-            if (current.mode === 'login' && message.type === 'login-input-ready' && command.credentials) {
+            if (message.type === 'login-input-ready' && command.credentials) {
               const credentials = command.credentials;
               delete command.credentials;
               child.send({ type: 'login-credentials', ...credentials }, (error) => {
@@ -340,7 +345,7 @@ function createApp({ spawnProcess = spawn, runDir = path.join(ROOT, '.web-runs')
                 }
               });
             }
-            if (current.mode === 'login' && message.type === 'login-saved') { revision++; broadcast('state', state()); }
+            if (message.type === 'login-saved') { revision++; broadcast('state', state()); }
             if (current.mode === 'login' && message.type === 'login-required') { revision++; broadcast('state', state()); }
             if (current.mode === 'manual' && message.type === 'snapshot-ready') { current.snapshotReady = true; revision++; broadcast('state', state()); }
             if (message.type === 'snapshot-result' && snapshotPending?.id === message.id) snapshotPending.done(message);

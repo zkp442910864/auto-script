@@ -9,7 +9,7 @@
 - 根目录 `npm start` 启动 `web/server.js`，默认地址 `http://127.0.0.1:3000`；`PORT` 可改端口。Web 只用 Node 内置模块，不需要打包。
 - `npm run setup` 安装两套自动化脚本的依赖，需要本机 Google Chrome。`npm test` 运行控制台集成测试；`npm run dev` 监视服务文件变化，开发时请勿在业务任务运行中重启。
 - 前端在 `web/public/`，使用原生 HTML、CSS、JavaScript。界面为中文，保持桌面和移动端可用。
-- `POST /api/run` 接收 `{task: 'shipping'|'packing', mode: 'probe'|'dry'|'minimal'|'auto', options: {...}}`。参数允许数值型 `maxRounds`、`slowMo`、`fill` / `boxes`，布尔型 `regularStock` / `overseasStock`（仅 `shipping`，控制台默认勾选，分别透传 `--regular-stock` / `--overseas-stock`），布尔型 `printPackLabels`（仅 `packing`，控制台默认勾选，透传 `--print-pack-labels`），以及 `browserMode: auto|profile`、1024–65535 整数 `browserPort`，装箱固定复用 `shipping-auto/.pw-profile`，无需登录配置选项。不得提供任意命令、脚本路径或 shell 执行入口。
+- `POST /api/run` 接收 `{task: 'login'|'shipping'|'packing'|'all', mode: 'login'|'probe'|'dry'|'minimal'|'auto'|'manual', options: {...}}`（其中 `all` 仅允许 `dry`/`minimal`/`auto`，执行 `shared/run-all.js` 依次串联 `shipping-auto` 与 `packing-auto`）。参数允许数值型 `maxRounds`、`slowMo`、`fill` / `boxes`，布尔型 `regularStock` / `overseasStock`（`shipping` / `all`）、`printPackLabels`（`packing` / `all`），以及浏览器选项 `browserMode: auto|profile`、1024–65535 整数 `browserPort`、布尔型 `headless`（透传 `AUTO_BROWSER_HEADLESS`，登录与主动快照固定有界面）和 25–500 整数 `defaultZoom`（默认 80，透传 `AUTO_BROWSER_ZOOM`）；非 `manual` 模式可附带成对凭据与 `acceptAgreement`，仅通过 IPC 传递给子进程供未登录时自动登录（`shared/auto-login.js`），失败再回退可见窗口手动登录。装箱固定复用 `shipping-auto/.pw-profile`，无需登录配置选项。不得提供任意命令、脚本路径或 shell 执行入口。
 - `GET /api/events` 为 SSE，`state` 事件同步当前任务和日志缓冲，`log` 事件推送 stdout / stderr；带心跳和自动重连。`GET /api/state` 提供同一状态。`instance` / `revision` 用于避免旧响应覆盖新状态。
 - `GET /api/shots` 枚举允许目录的 PNG，`GET /api/shots/:task/:file` 返回原图；不向浏览器提供可执行的 `probe.html`。`GET /api/log` 下载最新任务完整日志。
 

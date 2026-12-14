@@ -49,7 +49,7 @@ const { handleFailures } = require('./compliance');
 const { failureSnapshot } = require('../shared/failure-snapshot');
 const path = require('path');
 const { chromium } = require('playwright-core');
-const { openBrowser, openTaskBrowser, runtimeOptions } = require('../shared/browser-session');
+const { openBrowser, openTaskBrowser, receiveCredentials, runtimeOptions } = require('../shared/browser-session');
 
 /* ------------------------------ 命令行参数 ------------------------------ */
 // 支持 --dry / --debug / --fill=53 / --max-rounds=3 / --slowmo=300 / --cdp=... / --probe
@@ -1482,10 +1482,12 @@ async function probe(page) {
 
 async function main() {
   const closeBrowser = hasFlag('close-browser');
+  const credentials = await receiveCredentials();
   const session = await (closeBrowser ? openTaskBrowser : openBrowser)({ chromium, profileDir: CFG.profileDir, slowMo: CFG.slowMo, cdp: CFG.cdp, ...runtimeOptions(), log });
-  const { page } = session;
+  const initialUrl = CFG.regularStock || CFG.overseasStock ? CFG.regularStockUrl : CFG.url;
 
   try {
+    const page = await session.ensureLoggedIn(initialUrl, { credentials });
     await run(page);
   } finally {
     if (closeBrowser) {

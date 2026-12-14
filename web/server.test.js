@@ -390,14 +390,23 @@ test('所有流程自动共用同一 Chrome 登录目录，无需配置选项', 
 });
 
 test('三个脚本及主动快照共用浏览器选项，拒绝非法模式与端口', () => {
-  for (const [task, modes] of [['login', ['login']], ['shipping', ['probe', 'dry', 'auto', 'manual']], ['packing', ['probe', 'dry', 'auto', 'manual']]]) {
+  for (const [task, modes] of [['login', ['login']], ['shipping', ['probe', 'dry', 'auto', 'manual']], ['packing', ['probe', 'dry', 'auto', 'manual']], ['all', ['dry', 'minimal', 'auto']]]) {
     for (const mode of modes) {
       const command = taskCommand({ task, mode, options: { browserMode: 'auto', browserPort: 9333 } });
-      assert.deepEqual(command.browser, { browserMode: 'auto', browserPort: 9333 });
+      assert.deepEqual(command.browser, { browserMode: 'auto', browserPort: 9333, headless: false, defaultZoom: 80 });
+      assert.deepEqual(taskCommand({ task, mode, options: { browserMode: 'profile', headless: true, defaultZoom: 90 } }).browser, { browserMode: 'profile', browserPort: 9222, headless: true, defaultZoom: 90 });
       assert.doesNotMatch(command.args.join(' '), /9333|--browser=/);
-      for (const options of [{ browserMode: 'other' }, { browserPort: '9222' }, { browserPort: 0 }, { browserPort: 65536 }]) assert.throws(() => taskCommand({ task, mode, options }));
+      for (const options of [{ browserMode: 'other' }, { browserPort: '9222' }, { browserPort: 0 }, { browserPort: 65536 }, { headless: '1' }, { defaultZoom: 10 }, { defaultZoom: 600 }]) assert.throws(() => taskCommand({ task, mode, options }));
     }
   }
+  const allCommand = taskCommand({ task: 'all', mode: 'auto', options: { fill: 50, regularStock: true, overseasStock: false, boxes: 2, printPackLabels: true } });
+  assert.equal(allCommand.args[0], 'run-all.js');
+  assert.ok(allCommand.args.includes('--fill=50'));
+  assert.ok(allCommand.args.includes('--regular-stock'));
+  assert.ok(allCommand.args.includes('--boxes=2'));
+  assert.ok(allCommand.args.includes('--print-pack-labels'));
+  assert.throws(() => taskCommand({ task: 'all', mode: 'probe' }));
+  assert.throws(() => taskCommand({ task: 'all', mode: 'manual' }));
 });
 
 test('用户浏览器方式允许无凭据准备，状态同步实际方式及回退原因', async (t) => {
@@ -421,6 +430,8 @@ test('用户浏览器方式允许无凭据准备，状态同步实际方式及�
   assert.deepEqual(state.run.browser, { mode: 'profile', fallbackReason: '未检测到用户浏览器' });
   assert.equal(call.env.AUTO_BROWSER_MODE, 'auto');
   assert.equal(call.env.AUTO_BROWSER_PORT, '9333');
+  assert.equal(call.env.AUTO_BROWSER_HEADLESS, '0');
+  assert.equal(call.env.AUTO_BROWSER_ZOOM, '80');
   assert.equal(call.env.CDP, '');
   assert.equal((await f.request({ task: 'shipping', mode: 'auto' })).status, 409);
 });

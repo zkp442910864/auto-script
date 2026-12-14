@@ -7,8 +7,9 @@ const { once, EventEmitter } = require('node:events');
 const { browserOptions, discoverBrowser, openBrowser } = require('./browser-session');
 
 test('浏览器参数只接受固定模式与本机数字端口', () => {
-  assert.deepEqual(browserOptions(), { browserMode: 'profile', browserPort: 9222 });
-  for (const options of [{ browserMode: 'other' }, { browserPort: '9222' }, { browserPort: 80 }, { browserPort: 65536 }, { browserPort: 9222.5 }]) assert.throws(() => browserOptions(options));
+  assert.deepEqual(browserOptions(), { browserMode: 'profile', browserPort: 9222, headless: false, defaultZoom: 80 });
+  assert.deepEqual(browserOptions({ headless: true, defaultZoom: 100 }), { browserMode: 'profile', browserPort: 9222, headless: true, defaultZoom: 100 });
+  for (const options of [{ browserMode: 'other' }, { browserPort: '9222' }, { browserPort: 80 }, { browserPort: 65536 }, { browserPort: 9222.5 }, { headless: 'yes' }, { defaultZoom: '80' }, { defaultZoom: 20 }, { defaultZoom: 501 }, { defaultZoom: 80.5 }]) assert.throws(() => browserOptions(options));
 });
 
 test('调试探测不跟随重定向、拒绝非本机或其他端口的 websocket', async (t) => {
@@ -130,4 +131,84 @@ test('启动期间收到停止信号，等待浏览器清理后退出且不开�
   assert.equal(exitCode, 143);
   assert.match(output, /CLEANED/);
   assert.doesNotMatch(output, /BUSINESS_STARTED/);
+});
+
+test('无头模式已登录时保持后台运行，未登录时自动切换可见窗口等待登录', async () => {
+  const launches = [];
+  let closedHeadless = 0;
+  let currentUrl = 'https://seller.kuajingmaihuo.com/main/order-manage';
+  const makeContext = (headless) => {
+    const page = {
+      url: () => currentUrl,
+      goto: async (url) => { if (headless && url.includes('need-login')) currentUrl = 'https://seller.kuajingmaihuo.com/login'; else if (!headless) currentUrl = url; },
+      waitForTimeout: async () => {},
+      waitForURL: async (predicate) => { currentUrl = 'https://seller.kuajingmaihuo.com/main/order-manage'; assert.equal(predicate(new URL(currentUrl)), true); },
+      addInitScript: async () => {},
+      evaluate: async () => 0.8,
+      locator: () => ({ first: () => ({ count: async () => 0, isVisible: async () => false }) }),
+    };
+    return {
+      pages: () => [page],
+      newPage: async () => page,
+      removeListener: () => {},
+      close: async () => { if (headless) closedHeadless++; },
+    };
+  };
+  const chromium = {
+    launchPersistentContext: async (_dir, options) => {
+      launches.push(options.headless);
+      return makeContext(options.headless);
+    },
+  };
+
+  const loggedInSession = await openBrowser({ chromium, profileDir: '/mock', headless: true, log: () => {} });
+  assert.equal(loggedInSession.headless, true);
+  await loggedInSession.ensureLoggedIn('https://seller.kuajingmaihuo.com/main/order-manage', { settleMs: 0 });
+  assert.deepEqual(launches, [true]);
+  assert.equal(loggedInSession.headless, true);
+  await loggedInSession.close();
+
+  launches.length = 0;
+  closedHeadless = 0;
+  const needLoginSession = await openBrowser({ chromium, profileDir: '/mock', headless: true, log: () => {} });
+  const activePage = await needLoginSession.ensureLoggedIn('https://seller.kuajingmaihuo.com/need-login', { settleMs: 0 });
+  assert.deepEqual(launches, [true, false]);
+  assert.equal(closedHeadless, 1);
+  assert.equal(needLoginSession.headless, false);
+  assert.equal(activePage, needLoginSession.page);
+  await needLoginSession.close();
+
+  // 无头模式自动登录成功：保持无头后台运行，不弹出可见窗口，并清空凭据
+  launches.length = 0;
+  closedHeadless = 0;
+  const autoOkCreds = { username: '13800138000', password: 'secret', acceptAgreement: true };
+  const autoOkSession = await openBrowser({ chromium, profileDir: '/mock', headless: true, log: () => {} });
+  await autoOkSession.ensureLoggedIn('https://seller.kuajingmaihuo.com/need-login', {
+    credentials: autoOkCreds,
+    settleMs: 0,
+    autoLogin: async () => 'submitted',
+  });
+  assert.deepEqual(launches, [true]);
+  assert.equal(closedHeadless, 0);
+  assert.equal(autoOkSession.headless, true);
+  assert.equal(autoOkCreds.username, '');
+  assert.equal(autoOkCreds.password, '');
+  await autoOkSession.close();
+
+  // 无头模式自动登录失败：关闭无头浏览器并切换可见窗口等待手动登录
+  launches.length = 0;
+  closedHeadless = 0;
+  const autoFailCreds = { username: '13800138000', password: 'secret', acceptAgreement: false };
+  const autoFailSession = await openBrowser({ chromium, profileDir: '/mock', headless: true, log: () => {} });
+  await autoFailSession.ensureLoggedIn('https://seller.kuajingmaihuo.com/need-login', {
+    credentials: autoFailCreds,
+    settleMs: 0,
+    autoLogin: async () => 'agreement-required',
+  });
+  assert.deepEqual(launches, [true, false]);
+  assert.equal(closedHeadless, 1);
+  assert.equal(autoFailSession.headless, false);
+  assert.equal(autoFailCreds.username, '');
+  assert.equal(autoFailCreds.password, '');
+  await autoFailSession.close();
 });

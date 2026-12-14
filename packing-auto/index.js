@@ -65,7 +65,7 @@
 const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright-core');
-const { openTaskBrowser, runtimeOptions } = require('../shared/browser-session');
+const { openTaskBrowser, receiveCredentials, runtimeOptions } = require('../shared/browser-session');
 const { failureSnapshot } = require('../shared/failure-snapshot');
 
 /* ------------------------------ 命令行参数 ------------------------------ */
@@ -1432,12 +1432,13 @@ async function processOne(page, target) {
 }
 
 async function main() {
+  const credentials = await receiveCredentials();
   const session = await launch();
-  const { page } = session;
-  page.on('dialog', (d) => d.accept().catch(() => {}));
-  page.setDefaultTimeout(20000);
 
   try {
+    const page = await session.ensureLoggedIn(CFG.url, { credentials });
+    page.on('dialog', (d) => d.accept().catch(() => {}));
+    page.setDefaultTimeout(20000);
     if (CFG.probe) {
       await probe(page);
       return;

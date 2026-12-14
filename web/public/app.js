@@ -15,15 +15,18 @@ let revision = -1;
 let profiles = {};
 const LOGIN_CACHE_KEY = 'auto-console.login.v1';
 const BROWSER_CACHE_KEY = 'auto-console.browser.v1';
+const TASK_OPTIONS_CACHE_KEY = 'auto-console.tasks.v1';
 let checkingBrowser = false;
 try {
   const cached = JSON.parse(localStorage.getItem(BROWSER_CACHE_KEY));
   if (cached && ['auto', 'profile'].includes(cached.browserMode)) $('#browser-mode').value = cached.browserMode;
   if (Number.isSafeInteger(cached?.browserPort) && cached.browserPort >= 1024 && cached.browserPort <= 65535) $('#browser-port').value = cached.browserPort;
+  if (typeof cached?.headless === 'boolean') $('#browser-headless').checked = cached.headless;
+  if (Number.isSafeInteger(cached?.defaultZoom) && cached.defaultZoom >= 25 && cached.defaultZoom <= 500) $('#browser-zoom').value = cached.defaultZoom;
 } catch {}
 function browserOptions() {
   const browserMode = $('#browser-mode').value;
-  return { browserMode, browserPort: browserMode === 'profile' ? 9222 : Number($('#browser-port').value) };
+  return { browserMode, browserPort: browserMode === 'profile' ? 9222 : Number($('#browser-port').value), headless: Boolean($('#browser-headless')?.checked), defaultZoom: Number($('#browser-zoom')?.value || 80) };
 }
 function browserControlsChanged() {
   const options = browserOptions();
@@ -34,12 +37,53 @@ function browserControlsChanged() {
   $('#browser-command-win').textContent = `& "$env:ProgramFiles\\Google\\Chrome\\Application\\chrome.exe" ${flags} "--user-data-dir=$env:LOCALAPPDATA\\AutoUserChrome"`;
   $('#browser-command-linux').textContent = `google-chrome ${flags} --user-data-dir="$HOME/.auto-user-chrome"`;
   $('#browser-check-result').textContent = options.browserMode === 'profile' ? '使用原来的共享 Chrome 配置，无需开启调试端口。' : '执行前可检测调试服务；执行时会重新连接。';
-  $('#browser-status').textContent = options.browserMode === 'profile' ? '独立 Chrome' : '优先用户浏览器';
+  $('#browser-status').textContent = `${options.browserMode === 'profile' ? '独立 Chrome' : '优先用户浏览器'}${options.headless ? ' · 无头' : ''}`;
   loginControls();
   controls();
 }
 $('#browser-mode').addEventListener('change', browserControlsChanged);
 $('#browser-port').addEventListener('input', browserControlsChanged);
+$('#browser-headless').addEventListener('change', browserControlsChanged);
+$('#browser-zoom').addEventListener('input', browserControlsChanged);
+const taskCards = ['shipping', 'packing'].map((name) => [name, $(`[data-task="${name}"]`)]).filter(([, card]) => Boolean(card));
+function cacheTaskOptions() {
+  const data = {};
+  for (const [name, card] of taskCards) {
+    data[name] = {};
+    for (const input of card.querySelectorAll('input[name]')) {
+      data[name][input.name] = input.type === 'checkbox' ? input.checked : input.value;
+    }
+  }
+  try { localStorage.setItem(TASK_OPTIONS_CACHE_KEY, JSON.stringify(data)); } catch {}
+}
+function restoreTaskOptions() {
+  try {
+    const cached = JSON.parse(localStorage.getItem(TASK_OPTIONS_CACHE_KEY));
+    if (!cached || typeof cached !== 'object') return;
+    for (const [name, card] of taskCards) {
+      const saved = cached[name];
+      if (!saved || typeof saved !== 'object') continue;
+      for (const input of card.querySelectorAll('input[name]')) {
+        const value = saved[input.name];
+        if (input.type === 'checkbox') {
+          if (typeof value === 'boolean') input.checked = value;
+        } else if (typeof value === 'string' || typeof value === 'number') {
+          const num = Number(value);
+          const min = input.min !== '' ? Number(input.min) : -Infinity;
+          const max = input.max !== '' ? Number(input.max) : Infinity;
+          if (String(value).trim() !== '' && Number.isSafeInteger(num) && num >= min && num <= max) input.value = String(num);
+        }
+      }
+    }
+  } catch {}
+}
+restoreTaskOptions();
+for (const [, card] of taskCards) {
+  for (const input of card.querySelectorAll('input[name]')) {
+    input.addEventListener('input', cacheTaskOptions);
+    input.addEventListener('change', cacheTaskOptions);
+  }
+}
 $('#browser-check').addEventListener('click', async () => {
   if ($('#browser-check').disabled || !$('#browser-port').reportValidity()) return;
   const selected = browserOptions();
@@ -56,9 +100,8 @@ $('#browser-check').addEventListener('click', async () => {
 
 const drawers = {
   settings: { drawer: $('#settings-drawer'), overlay: $('#settings-overlay'), toggle: $('#settings-toggle'), close: $('#settings-close') },
-  login: { drawer: $('#login-drawer'), overlay: $('#login-overlay'), toggle: $('#login-open-settings'), close: $('#login-settings-close') },
 };
-const openDrawers = { settings: false, login: false };
+const openDrawers = { settings: false };
 let drawerReturnFocus = null;
 function setDrawerOpen(name, open) {
   const target = drawers[name];
@@ -81,16 +124,29 @@ function setDrawerOpen(name, open) {
   }
 }
 function setSettingsOpen(open) { setDrawerOpen('settings', open); }
-function setLoginOpen(open) { setDrawerOpen('login', open); }
 drawers.settings.drawer.inert = true;
-drawers.login.drawer.inert = true;
 drawers.settings.toggle.addEventListener('click', () => setDrawerOpen('settings', !openDrawers.settings));
 drawers.settings.close.addEventListener('click', () => setDrawerOpen('settings', false));
 drawers.settings.overlay.addEventListener('click', () => setDrawerOpen('settings', false));
-for (const trigger of [$('#login-open-settings'), $('#login-open-settings-card')]) trigger?.addEventListener('click', () => setDrawerOpen('login', !openDrawers.login));
-$('#login-settings-close').addEventListener('click', () => setDrawerOpen('login', false));
-drawers.login.overlay.addEventListener('click', () => setDrawerOpen('login', false));
+const moreDock = $('#more-dock');
+const moreToggle = $('#more-toggle');
+const morePanel = $('#more-panel');
+const moreClose = $('#more-close');
+function setMoreOpen(open) {
+  if (!moreDock || !morePanel || !moreToggle) return;
+  moreDock.classList.toggle('open', open);
+  moreToggle.setAttribute('aria-expanded', String(open));
+  morePanel.setAttribute('aria-hidden', String(!open));
+  morePanel.inert = !open;
+}
+setMoreOpen(false);
+moreToggle?.addEventListener('click', () => setMoreOpen(!moreDock.classList.contains('open')));
+moreClose?.addEventListener('click', () => setMoreOpen(false));
+document.addEventListener('click', (event) => {
+  if (moreDock?.classList.contains('open') && !moreDock.contains(event.target)) setMoreOpen(false);
+});
 document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && moreDock?.classList.contains('open')) { event.preventDefault(); setMoreOpen(false); return; }
   const activeDrawer = Object.values(drawers).find((item) => item.drawer.classList.contains('open'))?.drawer;
   if (event.key === 'Escape' && activeDrawer) { event.preventDefault(); setDrawerOpen(Object.keys(drawers).find((name) => drawers[name].drawer === activeDrawer), false); return; }
   if (event.key !== 'Tab' || !activeDrawer) return;
@@ -108,7 +164,8 @@ function cacheLogin() {
   try {
     const username = $('#login-username').value;
     const password = $('#login-password').value;
-    if (username || password) localStorage.setItem(LOGIN_CACHE_KEY, JSON.stringify({ username, password }));
+    const acceptAgreement = $('#login-consent').checked;
+    if (username || password || acceptAgreement) localStorage.setItem(LOGIN_CACHE_KEY, JSON.stringify({ username, password, acceptAgreement }));
     else localStorage.removeItem(LOGIN_CACHE_KEY);
     $('#login-cache-note').textContent = '账号密码自动缓存在当前浏览器本地，刷新后恢复；点击「清除登录信息」可删除。';
   } catch {
@@ -121,6 +178,7 @@ function restoreLogin() {
     if (!value || typeof value.username !== 'string' || typeof value.password !== 'string' || value.username.length > 256 || value.password.length > 1024) return;
     $('#login-username').value = value.username;
     $('#login-password').value = value.password;
+    if (typeof value.acceptAgreement === 'boolean') $('#login-consent').checked = value.acceptAgreement;
   } catch { /* Unavailable storage or an invalid cache must not block the console. */ }
 }
 function resetLoginFields() {
@@ -133,6 +191,7 @@ for (const input of [$('#login-username'), $('#login-password')]) {
   input.addEventListener('input', cacheLogin);
   input.addEventListener('change', cacheLogin);
 }
+$('#login-consent').addEventListener('change', cacheLogin);
 window.addEventListener('storage', (event) => {
   if ((event.key === LOGIN_CACHE_KEY || event.key === null) && event.newValue === null) resetLoginFields();
 });
@@ -158,10 +217,14 @@ function controls() {
   // The settings drawer stays reachable while a task runs; only its inputs are locked.
   $('#settings-toggle').disabled = false;
   $('#settings-close').disabled = false;
+  if (moreToggle) moreToggle.disabled = false;
+  if (moreClose) moreClose.disabled = false;
   $('#download').disabled = busy || !run;
   $('#browser-port').disabled = busy || $('#browser-mode').value === 'profile';
   $('#browser-check').disabled = busy || $('#browser-mode').value === 'profile';
-  $('#browser-run').textContent = run?.browser ? `本次任务：${run.browser.mode === 'attached' ? '使用用户浏览器，结束后保留窗口' : '使用原来的独立 Chrome'}${run.browser.fallbackReason ? `；回退原因：${run.browser.fallbackReason}` : ''}` : run?.status === 'running' ? '正在准备浏览器连接…' : '尚未执行任务。';
+  $('#browser-headless').disabled = busy;
+  $('#browser-zoom').disabled = busy;
+  $('#browser-run').textContent = run?.browser ? `本次任务：${run.browser.mode === 'attached' ? '使用用户浏览器，结束后保留窗口' : run.browser.headless ? '无头模式（独立 Chrome 后台运行）' : '使用原来的独立 Chrome'}${run.browser.fallbackReason ? `；说明：${run.browser.fallbackReason}` : ''}` : run?.status === 'running' ? '正在准备浏览器连接…' : '尚未执行任务。';
   $('#stop').disabled = !connected || pending || run?.status !== 'running' || Boolean(run?.stopRequested);
   $('#login-stop').hidden = run?.task !== 'login' || run?.status !== 'running';
   $('#login-stop').disabled = $('#stop').disabled;
@@ -262,6 +325,7 @@ $('#login-form').addEventListener('submit', async (event) => {
   if (!connected || pending || run?.status === 'running') return;
   cacheLogin();
   if (!$('#browser-port').reportValidity()) return;
+  if (!$('#browser-zoom').reportValidity()) return;
   const options = browserOptions();
   if (options.browserMode === 'auto' || !profiles.shipping?.saved) {
     options.username = $('#login-username').value.trim();
@@ -347,18 +411,35 @@ document.querySelectorAll('[data-mode]').forEach((button) => button.addEventList
   if (!connected || pending || run?.status === 'running') return;
   const card = button.closest('[data-task]');
   if (!$('#browser-port').reportValidity()) return;
+  if (!$('#browser-zoom').reportValidity()) return;
   const options = browserOptions();
-  if (card.dataset.task === 'shipping' && !labelReady && ['minimal', 'auto'].includes(button.dataset.mode)) {
+  if (button.dataset.mode !== 'manual') {
+    const username = $('#login-username')?.value.trim() || '';
+    const password = $('#login-password')?.value || '';
+    if (username && password) {
+      options.username = username;
+      options.password = password;
+      options.acceptAgreement = Boolean($('#login-consent')?.checked);
+    }
+  }
+  if ((card.dataset.task === 'shipping' || card.dataset.task === 'all') && !labelReady && ['minimal', 'auto'].includes(button.dataset.mode)) {
     $('.compliance').open = true;
     return alert('请先确认商品合规配置已保存');
   }
-  for (const input of card.querySelectorAll('input[name]')) {
-    if (!input.reportValidity()) return;
-    options[input.name] = input.type === 'checkbox' ? input.checked : Number(input.value);
+  const sourceCards = card.dataset.task === 'all'
+    ? [$('[data-task="shipping"]'), $('[data-task="packing"]')].filter(Boolean)
+    : [card];
+  for (const source of sourceCards) {
+    for (const input of source.querySelectorAll('input[name]')) {
+      if (!input.reportValidity()) return;
+      if (input.name === 'maxRounds' && options.maxRounds !== undefined) continue;
+      options[input.name] = input.type === 'checkbox' ? input.checked : Number(input.value);
+    }
   }
   // Tests exercise one round, regardless of the limit intended for production.
   if (button.dataset.mode !== 'auto') options.maxRounds = 1;
   pending = true;
+  if (card.dataset.task === 'all') setMoreOpen(false);
   $('#error').hidden = true;
   controls();
   try {
