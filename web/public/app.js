@@ -54,45 +54,54 @@ $('#browser-check').addEventListener('click', async () => {
   finally { checkingBrowser = false; controls(); }
 });
 
-const drawer = $('#settings-drawer');
-const drawerOverlay = $('#settings-overlay');
-const settingsToggle = $('#settings-toggle');
-const settingsClose = $('#settings-close');
+const drawers = {
+  settings: { drawer: $('#settings-drawer'), overlay: $('#settings-overlay'), toggle: $('#settings-toggle'), close: $('#settings-close') },
+  login: { drawer: $('#login-drawer'), overlay: $('#login-overlay'), toggle: $('#login-open-settings'), close: $('#login-settings-close') },
+};
+const openDrawers = { settings: false, login: false };
 let drawerReturnFocus = null;
-function setSettingsOpen(open) {
-  drawer.classList.toggle('open', open);
-  drawerOverlay.classList.toggle('open', open);
-  document.body.classList.toggle('drawer-open', open);
-  drawer.setAttribute('aria-hidden', String(!open));
-  drawer.inert = !open;
-  settingsToggle.setAttribute('aria-expanded', String(open));
+function setDrawerOpen(name, open) {
+  const target = drawers[name];
+  if (!target) return;
+  openDrawers[name] = open;
+  target.drawer.classList.toggle('open', open);
+  target.overlay.classList.toggle('open', open);
+  document.body.classList.toggle('drawer-open', Object.values(openDrawers).some(Boolean));
+  target.drawer.setAttribute('aria-hidden', String(!open));
+  target.drawer.inert = !open;
+  target.toggle.setAttribute('aria-expanded', String(open));
   if (open) {
     drawerReturnFocus = document.activeElement;
-    drawer.focus();
+    target.drawer.focus();
   } else {
-    const target = drawerReturnFocus;
+    const focusTarget = drawerReturnFocus;
     drawerReturnFocus = null;
-    if (target && target !== document.body && document.contains(target) && !target.disabled) target.focus();
-    else settingsToggle.focus();
+    if (focusTarget && focusTarget !== document.body && document.contains(focusTarget) && !focusTarget.disabled) focusTarget.focus();
+    else target.toggle.focus();
   }
 }
-drawer.inert = true;
-settingsToggle.addEventListener('click', () => setSettingsOpen(!drawer.classList.contains('open')));
-settingsClose.addEventListener('click', () => setSettingsOpen(false));
-drawerOverlay.addEventListener('click', () => setSettingsOpen(false));
+function setSettingsOpen(open) { setDrawerOpen('settings', open); }
+function setLoginOpen(open) { setDrawerOpen('login', open); }
+drawers.settings.drawer.inert = true;
+drawers.login.drawer.inert = true;
+drawers.settings.toggle.addEventListener('click', () => setDrawerOpen('settings', !openDrawers.settings));
+drawers.settings.close.addEventListener('click', () => setDrawerOpen('settings', false));
+drawers.settings.overlay.addEventListener('click', () => setDrawerOpen('settings', false));
+for (const trigger of [$('#login-open-settings'), $('#login-open-settings-card')]) trigger?.addEventListener('click', () => setDrawerOpen('login', !openDrawers.login));
+$('#login-settings-close').addEventListener('click', () => setDrawerOpen('login', false));
+drawers.login.overlay.addEventListener('click', () => setDrawerOpen('login', false));
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && drawer.classList.contains('open')) { event.preventDefault(); setSettingsOpen(false); }
-});
-drawer.addEventListener('keydown', (event) => {
-  if (event.key !== 'Tab') return;
-  const focusable = [...drawer.querySelectorAll('button, input, select, summary, a[href]')].filter((el) => !el.disabled && (el.checkVisibility ? el.checkVisibility({ checkVisibilityCSS: true }) : el.offsetParent !== null));
+  const activeDrawer = Object.values(drawers).find((item) => item.drawer.classList.contains('open'))?.drawer;
+  if (event.key === 'Escape' && activeDrawer) { event.preventDefault(); setDrawerOpen(Object.keys(drawers).find((name) => drawers[name].drawer === activeDrawer), false); return; }
+  if (event.key !== 'Tab' || !activeDrawer) return;
+  const focusable = [...activeDrawer.querySelectorAll('button, input, select, summary, a[href]')].filter((el) => !el.disabled && (el.checkVisibility ? el.checkVisibility({ checkVisibilityCSS: true }) : el.offsetParent !== null));
   if (!focusable.length) return;
   const first = focusable[0];
   const last = focusable[focusable.length - 1];
   const active = document.activeElement;
-  if (event.shiftKey && (active === first || active === drawer)) { event.preventDefault(); last.focus(); }
+  if (event.shiftKey && (active === first || active === activeDrawer)) { event.preventDefault(); last.focus(); }
   else if (!event.shiftKey && active === last) { event.preventDefault(); first.focus(); }
-  else if (!drawer.contains(active)) { event.preventDefault(); first.focus(); }
+  else if (!activeDrawer.contains(active)) { event.preventDefault(); first.focus(); }
 });
 
 function cacheLogin() {
@@ -138,7 +147,8 @@ function loginControls() {
   $('#login-consent-label').hidden = saved;
   $('#login-consent').required = !saved && !auto;
   $('#login-start').textContent = saved || auto ? '打开页面 / 登录准备' : '登录并打开页面';
-  $('#login-status').textContent = auto ? '已有登录可留空账号密码' : saved ? '已保存登录信息' : '首次登录';
+  const loginStatus = auto ? '已有登录可留空账号密码' : saved ? '已保存登录信息' : '首次登录';
+  for (const status of [$('#login-status'), $('#login-settings-status')]) if (status) status.textContent = loginStatus;
 }
 
 function controls() {
@@ -166,11 +176,11 @@ function controls() {
   document.querySelectorAll('.task-card').forEach((card) => card.classList.toggle('active', run?.status === 'running' && card.dataset.task === run.task));
   const notice = $('#notice');
   notice.classList.toggle('running', Boolean(run?.status === 'running'));
-  notice.textContent = !connected ? '服务连接已断开，正在自动重连；同步状态后才能继续操作。' : pending ? '正在启动脚本，请稍候…' : run?.status === 'running' ? run.mode === 'login' && !run.stopRequested ? '前置准备会话运行中 · 请在 Chrome 中完成操作，关闭窗口或点击「停止准备」后即可运行后续脚本。' : `正在${run.stopRequested ? '停止' : '执行'}「${run.taskName} · ${modeLabel(run.mode)}」，其他操作已锁定。` : '准备就绪 · 先完成登录与前置准备，再查看快照、测试演练，最后正式执行。';
+  notice.textContent = !connected ? '服务连接已断开，正在自动重连；同步状态后才能继续操作。' : pending ? '正在启动脚本，请稍候…' : run?.status === 'running' ? run.mode === 'login' && !run.stopRequested ? '前置准备会话运行中 · 请在 Chrome 中完成操作，关闭窗口或点击「停止准备」后即可运行后续脚本。' : `正在${run.stopRequested ? '停止' : '执行'}「${run.taskName} · ${modeLabel(run.mode)}」，其他操作已锁定。` : '准备就绪 · 先在设置中完成登录与前置准备，再查看快照、测试演练，最后正式执行。';
   $('#connection-dot').classList.toggle('offline', !connected);
   $('#connection-text').textContent = connected ? '服务已连接' : '正在连接服务';
 }
-function modeLabel(mode) { return { probe: '快照', dry: '测试演练', auto: '正式执行', manual: '主动快照', login: '登录 / 打开页面' }[mode] || mode; }
+function modeLabel(mode) { return { probe: '快照', dry: '测试演练', minimal: '最小执行', auto: '正式执行', manual: '主动快照', login: '登录 / 打开页面' }[mode] || mode; }
 function clock(value) { return new Date(value).toLocaleString('zh-CN', { hour12: false }); }
 function updateTime() {
   if (!run) return;

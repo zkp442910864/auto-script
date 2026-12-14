@@ -31,16 +31,33 @@ async function waitUntil(fn) {
 
 test('各模式映射为固定 Node 脚本，参数不通过 shell', () => {
   for (const task of ['shipping', 'packing']) {
-    for (const mode of ['probe', 'dry', 'auto']) {
+    for (const mode of ['probe', 'dry', 'minimal', 'auto']) {
       const command = taskCommand({ task, mode });
       assert.equal(path.basename(command.cwd), `${task}-auto`);
       assert.equal(command.args.includes('probe'), mode === 'probe');
       assert.equal(command.args.includes('--dry'), mode === 'dry');
+      assert.equal(command.args.includes('--minimal'), mode === 'minimal');
       assert.ok(command.args.includes(`--max-rounds=${mode === 'auto' ? 200 : 1}`));
       if (task === 'shipping') assert.ok(command.args.includes('--close-browser'));
     }
   }
-  for (const body of [null, { task: '__proto__', mode: 'auto' }, { task: 'shipping', mode: 'constructor' }, { task: 'packing', mode: 'auto', options: { boxes: '1; rm' } }, { task: 'shipping', mode: 'auto', options: { maxRounds: 0 } }, { task: 'shipping', mode: 'auto', options: [] }]) {
+  assert.ok(taskCommand({ task: 'shipping', mode: 'minimal', options: { maxRounds: 50, regularStock: true, overseasStock: true } }).args.includes('--max-rounds=1'));
+  assert.ok(taskCommand({ task: 'packing', mode: 'minimal', options: { maxRounds: 50 } }).args.includes('--max-rounds=1'));
+  assert.ok(taskCommand({ task: 'shipping', mode: 'auto', options: { regularStock: true } }).args.includes('--regular-stock'));
+  assert.ok(taskCommand({ task: 'shipping', mode: 'dry', options: { regularStock: true } }).args.includes('--regular-stock'));
+  assert.ok(taskCommand({ task: 'shipping', mode: 'probe', options: { regularStock: true } }).args.includes('--regular-stock'));
+  assert.ok(!taskCommand({ task: 'shipping', mode: 'auto', options: { regularStock: false } }).args.includes('--regular-stock'));
+  assert.ok(!taskCommand({ task: 'shipping', mode: 'auto' }).args.includes('--regular-stock'));
+  assert.ok(!taskCommand({ task: 'shipping', mode: 'manual', options: { regularStock: true } }).args.includes('--regular-stock'));
+  assert.ok(taskCommand({ task: 'shipping', mode: 'auto', options: { overseasStock: true } }).args.includes('--overseas-stock'));
+  assert.ok(taskCommand({ task: 'shipping', mode: 'dry', options: { overseasStock: true } }).args.includes('--overseas-stock'));
+  assert.ok(taskCommand({ task: 'shipping', mode: 'probe', options: { overseasStock: true } }).args.includes('--overseas-stock'));
+  assert.ok(!taskCommand({ task: 'shipping', mode: 'auto', options: { overseasStock: false } }).args.includes('--overseas-stock'));
+  assert.ok(!taskCommand({ task: 'shipping', mode: 'auto' }).args.includes('--overseas-stock'));
+  assert.ok(!taskCommand({ task: 'shipping', mode: 'manual', options: { overseasStock: true } }).args.includes('--overseas-stock'));
+  const bothArgs = taskCommand({ task: 'shipping', mode: 'auto', options: { regularStock: true, overseasStock: true } }).args;
+  assert.ok(bothArgs.includes('--regular-stock') && bothArgs.includes('--overseas-stock'));
+  for (const body of [null, { task: '__proto__', mode: 'auto' }, { task: 'shipping', mode: 'constructor' }, { task: 'packing', mode: 'auto', options: { boxes: '1; rm' } }, { task: 'shipping', mode: 'auto', options: { maxRounds: 0 } }, { task: 'shipping', mode: 'auto', options: { regularStock: 'yes' } }, { task: 'shipping', mode: 'auto', options: { overseasStock: 1 } }, { task: 'shipping', mode: 'auto', options: [] }]) {
     assert.throws(() => taskCommand(body));
   }
 });

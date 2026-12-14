@@ -27,6 +27,7 @@
  *   --boxes=1          发货总箱/包数，默认 1
  *   --max-rounds=200   最多处理多少单
  *   --slowmo=120       每步延迟（毫秒），页面卡就调大
+ *   --minimal          最小执行路线：仅处理 1 条发货单跑通流程
  *   --profile=<dir>    Chrome 配置目录，默认 ../shipping-auto/.pw-profile
  *   --browser=auto --browser-port=9222  优先连接本机用户 Chrome，失败回退原方式
  *   --cdp=http://127.0.0.1:9222   复用已开调试端口的 Chrome
@@ -82,6 +83,7 @@ const CFG = {
   slowMo: Number(flagVal('slowmo') || process.env.SLOWMO || 120),
   cdp: flagVal('cdp') || process.env.CDP || '',
   dry: hasFlag('dry') || process.env.DRY === '1',
+  minimal: hasFlag('minimal') || process.env.MINIMAL === '1',
   debug: hasFlag('debug') || process.env.DEBUG === '1',
   probe: ARGV.includes('probe') || hasFlag('probe'),
   keepOpen: hasFlag('keep-open'),
@@ -1138,8 +1140,10 @@ async function runLoop(page) {
   let success = 0;
   let consecutiveFail = 0;
   const handled = new Set();
+  const maxRounds = CFG.minimal ? 1 : CFG.maxRounds;
+  if (CFG.minimal) log('=== 最小执行模式：仅处理 1 条发货单跑通流程 ===');
 
-  for (let round = 1; round <= CFG.maxRounds; round++) {
+  for (let round = 1; round <= maxRounds; round++) {
     log(`\n========== 第 ${round} 轮 ==========`);
     await ensureListPage(page);
     await settle(page, 900);

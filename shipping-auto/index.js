@@ -26,6 +26,9 @@
  *   --fill=99999     要输入的实际发货数，默认 99999
  *   --max-rounds=3   最多跑几轮，默认 200
  *   --slowmo=300     每步延迟（毫秒），默认 120，页面卡就调大
+ *   --regular-stock  先执行前置步骤 01：到常规备货页全选并批量加入发货台，再走发货台流程
+ *   --overseas-stock 先执行前置步骤 02：到海外备货页全选并批量加入发货台，再走发货台流程
+ *   --minimal        最小执行路线：常规/海外备货各仅选 1 条加入发货台，发货台仅改 1 条创建 1 轮
  *   --browser=auto --browser-port=9222  优先连接本机用户 Chrome，失败回退原方式
  *   --cdp=http://127.0.0.1:9222   连接已开远程调试的 Chrome，复用现有登录态
  *   --debug          详细日志
@@ -58,6 +61,7 @@ const flagVal = (n) => {
 
 const CFG = {
   url: 'https://seller.kuajingmaihuo.com/main/order-manager/shipping-desk',
+  regularStockUrl: 'https://agentseller.temu.com/stock/fully-mgt/order-manage',
   fillValue: Number(flagVal('fill') || process.env.FILL || 99999),
   profileDir: path.join(__dirname, '.pw-profile'),
   shotDir: path.join(__dirname, 'shots'),
@@ -65,6 +69,9 @@ const CFG = {
   maxEditsPerRound: 300,
   slowMo: Number(flagVal('slowmo') || process.env.SLOWMO || 120),
   cdp: flagVal('cdp') || process.env.CDP || '',
+  regularStock: hasFlag('regular-stock') || process.env.REGULAR_STOCK === '1',
+  overseasStock: hasFlag('overseas-stock') || process.env.OVERSEAS_STOCK === '1',
+  minimal: hasFlag('minimal') || process.env.MINIMAL === '1',
   dry: hasFlag('dry') || process.env.DRY === '1',
   debug: hasFlag('debug') || process.env.DEBUG === '1',
   probe: ARGV.includes('probe') || hasFlag('probe'),
@@ -762,6 +769,10 @@ async function modifyAllRows(page) {
     if (status === 'ok') {
       okCount++;
       fails = 0;
+      if (CFG.minimal) {
+        log('  [最小执行] 已修改 1 条数据，直接去创建发货单');
+        break;
+      }
     } else if (status === 'skipped') {
       // 刚被置灰，不算错误，继续看下一个
       dlog('该行不可操作，继续');
@@ -1061,10 +1072,368 @@ async function createShippingOrder(page) {
   return true;
 }
 
+/* ------------------------------- 前置步骤：常规 / 海外备货 ------------------------------- */
+
+async function ensureRegularStockPage(page) {
+  log(`打开备货建议页：${CFG.regularStockUrl}`);
+  await page
+    .goto(CFG.regularStockUrl, { waitUntil: 'domcontentloaded', timeout: 90000 })
+    .catch((e) => log('导航异常：', e.message));
+  await settle(page, 1000);
+
+  if (/login|passport|sign/i.test(page.url())) {
+    log('⚠️ 未登录，请在打开的浏览器窗口里手动完成登录（最长等 5 分钟）…');
+    await page.waitForURL((u) => !/login|passport|sign/i.test(u.toString()), { timeout: 300000 });
+    log('登录完成，继续。');
+    await page.goto(CFG.regularStockUrl, { waitUntil: 'domcontentloaded', timeout: 90000 });
+    await settle(page, 1000);
+  }
+
+  // 等常规备货、海外备货或待发货标签渲染出来
+  const ready = page.locator('[data-testid="beast-core-tab-itemLabel"]').filter({ hasText: /常规备货|海外备货|待发货/ }).first();
+  await ready.waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
+}
+
+async function ensureTabActive(page, labelRe, labelName) {
+  const tab = await firstVisible(
+    page.locator('[data-testid="beast-core-tab-itemLabel"]').filter({ hasText: labelRe })
+  );
+  if (!tab) {
+    log(`⚠️ 未找到「${labelName}」标签，继续尝试当前视图`);
+    return '';
+  }
+  const info = await tab
+    .evaluate((el) => ({
+      text: (el.innerText || '').replace(/\s+/g, ' ').trim(),
+      active: /TAB_active_/i.test(el.className || '') || /TAB_active_/i.test(el.parentElement?.className || ''),
+    }))
+    .catch(() => ({ text: '', active: false }));
+  if (!info.active) {
+    log(`切换标签 → ${labelName}`);
+    await tab.scrollIntoViewIfNeeded().catch(() => {});
+    await tab.click({ timeout: 5000 });
+    await settle(page, 900);
+    const afterText = (await tab.innerText().catch(() => info.text)).replace(/\s+/g, ' ').trim();
+    return afterText;
+  }
+  dlog(`标签「${labelName}」已激活：${info.text}`);
+  return info.text;
+}
+
+async function setRegularStockPageSize(page, size = 100) {
+  const pager = page.locator('ul[data-testid="beast-core-pagination"]').first();
+  if (!(await pager.isVisible().catch(() => false))) return false;
+  const select = pager.locator('[data-testid="beast-core-select"]').first();
+  if (!(await select.isVisible().catch(() => false))) return false;
+
+  const input = select.locator('input[data-testid="beast-core-select-htmlInput"]').first();
+  const current = (await input.inputValue().catch(() => '')).trim();
+  if (current === String(size)) {
+    dlog(`每页条数已是 ${size}`);
+    return true;
+  }
+
+  log(`调整每页条数：${current || '默认'} → ${size}`);
+  const header = select.locator('[data-testid="beast-core-select-header"]').first();
+  await header.scrollIntoViewIfNeeded().catch(() => {});
+  await header.click({ timeout: 5000 });
+  await sleep(300);
+
+  const targetRe = new RegExp(`^\\s*${size}\\s*$`);
+  const optionSelectors = [
+    '[data-testid="beast-core-portal-main"] [role="option"]',
+    '[data-testid="beast-core-portal-main"] li',
+    '[role="option"]',
+    '[class*="ST_item"]',
+    '[class*="ST_option"]',
+  ];
+  let picked = false;
+  for (const sel of optionSelectors) {
+    const opt = await lastVisible(page.locator(sel).filter({ hasText: targetRe }));
+    if (opt) {
+      await opt.click({ timeout: 5000 });
+      picked = true;
+      break;
+    }
+  }
+  if (!picked) {
+    log(`⚠️ 未找到每页 ${size} 条选项，保持当前分页继续处理`);
+    await page.keyboard.press('Escape').catch(() => {});
+    return false;
+  }
+  await settle(page, 1000);
+  const updated = (await input.inputValue().catch(() => '')).trim();
+  dlog(`切换后每页条数：${updated}`);
+  return updated === String(size);
+}
+
+async function selectAllRegularStockRows(page) {
+  let cbx = await firstVisible(
+    page.locator('thead[data-testid="beast-core-table-middle-thead"] th label[data-testid="beast-core-checkbox"]')
+  );
+  if (!cbx) {
+    cbx = await firstVisible(page.locator('thead label[data-testid="beast-core-checkbox"]'));
+  }
+  if (!cbx) return false;
+
+  const checked = (await cbx.getAttribute('data-checked').catch(() => '')) === 'true';
+  if (!checked) {
+    await cbx.scrollIntoViewIfNeeded().catch(() => {});
+    await cbx.click({ timeout: 5000 }).catch(async () => {
+      const icon = cbx.locator('[data-testid="beast-core-checkbox-checkIcon"]').first();
+      await icon.click({ force: true, timeout: 5000 });
+    });
+    await settle(page, 500);
+  }
+  return (await cbx.getAttribute('data-checked').catch(() => '')) === 'true';
+}
+
+async function selectOneRegularStockRow(page) {
+  const rows = page.locator('tbody tr');
+  const rowCount = await rows.count().catch(() => 0);
+  const candidates = [];
+
+  for (let i = 0; i < rowCount; i++) {
+    const row = rows.nth(i);
+    const cbx = row.locator('label[data-testid="beast-core-checkbox"]').first();
+    if (!(await cbx.isVisible().catch(() => false))) continue;
+    const info = await row
+      .evaluate((tr) => {
+        const label = tr.querySelector('label[data-testid="beast-core-checkbox"]');
+        if (!label) return null;
+        const input = label.querySelector('input[type="checkbox"]');
+        const cbxDisabled =
+          /CBX_disabled_/i.test(label.className || '') ||
+          Boolean(input && (input.disabled || input.getAttribute('disabled') !== null));
+        if (cbxDisabled) return null;
+        const orderMatch = (tr.innerText || '').match(/W[A-Z]*\d{8,}/);
+        const joinLinks = Array.from(tr.querySelectorAll('a[data-testid="beast-core-button-link"], button[data-testid="beast-core-button"]'))
+          .filter((el) => (el.innerText || '').trim() === '加入发货台');
+        const joinEnabled = joinLinks.some(
+          (el) => !el.disabled && el.getAttribute('disabled') === null && !/BTN_disabled_/i.test(el.className || '')
+        );
+        return {
+          order: orderMatch ? orderMatch[0] : '',
+          joinEnabled,
+        };
+      })
+      .catch(() => null);
+    if (!info) continue;
+    candidates.push({ cbx, order: info.order, joinEnabled: info.joinEnabled });
+  }
+
+  candidates.sort((a, b) => Number(b.joinEnabled) - Number(a.joinEnabled));
+
+  const maxTries = Math.min(candidates.length, 20);
+  for (let i = 0; i < maxTries; i++) {
+    const item = candidates[i];
+    const alreadyChecked = (await item.cbx.getAttribute('data-checked').catch(() => '')) === 'true';
+    if (!alreadyChecked) {
+      await item.cbx.scrollIntoViewIfNeeded().catch(() => {});
+      await item.cbx.click({ timeout: 5000 }).catch(async () => {
+        const icon = item.cbx.locator('[data-testid="beast-core-checkbox-checkIcon"]').first();
+        await icon.click({ force: true, timeout: 5000 });
+      });
+      await settle(page, 400);
+    }
+
+    const isChecked = (await item.cbx.getAttribute('data-checked').catch(() => '')) === 'true';
+    if (!isChecked) continue;
+
+    const btn = await findBatchJoinButton(page);
+    if (btn && !btn.disabled) {
+      log(`[最小执行] 已勾选 1 条可加入发货台的数据${item.order ? `（${item.order}）` : ''}`);
+      return true;
+    }
+
+    // 该条不可加入发货台，取消勾选后尝试下一条
+    await item.cbx.click({ timeout: 5000 }).catch(() => {});
+    await sleep(250);
+  }
+
+  return false;
+}
+
+async function findBatchJoinButton(page) {
+  let btn = await firstVisible(
+    page.locator('button[data-testid="beast-core-button"]').filter({ hasText: /^批量加入发货台$/ })
+  );
+  if (!btn) {
+    btn = await firstVisible(page.getByRole('button', { name: '批量加入发货台' }));
+  }
+  if (!btn) return null;
+  const disabled = await btn
+    .evaluate((el) => Boolean(el.disabled) || el.getAttribute('disabled') !== null || /disabled/i.test(el.className || ''))
+    .catch(() => true);
+  return { el: btn, disabled };
+}
+
+async function confirmBatchJoinModal(page, pageNo, shotPrefix = 'regular-stock') {
+  const modalLocator = page
+    .locator('[data-testid="beast-core-modal"], [role="dialog"]')
+    .filter({ hasText: /确认批量加入发货台/ });
+  const modal = modalLocator.last();
+  try {
+    await modal.waitFor({ state: 'visible', timeout: 8000 });
+  } catch {
+    log('⚠️ 点击「批量加入发货台」后未出现确认弹窗');
+    await shot(page, `${shotPrefix}-no-modal-p${pageNo}`);
+    return { confirmed: false, dry: CFG.dry, missingModal: true };
+  }
+
+  const summary = (await modal.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+  const countMatch = summary.match(/已选中\s*\d+/);
+  log(`弹窗已出现：${countMatch ? countMatch[0] : summary.slice(0, 80)}`);
+  await shot(page, `${shotPrefix}-confirm-p${pageNo}`);
+
+  if (CFG.dry) {
+    log('[DRY] 演练模式：跳过点击「确认」，点击「取消」关闭弹窗');
+    const cancelBtn = await firstVisible(
+      modal.locator('button[data-testid="beast-core-button"]').filter({ hasText: /^取消$/ })
+    );
+    if (cancelBtn) {
+      await cancelBtn.click({ timeout: 5000 }).catch(() => {});
+      await modal.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+    }
+    return { confirmed: false, dry: true };
+  }
+
+  let confirmBtn = await firstVisible(
+    modal.locator('button[data-testid="beast-core-button"]').filter({ hasText: /^确认$/ })
+  );
+  if (!confirmBtn) {
+    confirmBtn = await firstVisible(modal.getByRole('button', { name: '确认' }));
+  }
+  if (!confirmBtn) {
+    log('✗ 确认弹窗中未找到「确认」按钮');
+    await shot(page, `${shotPrefix}-no-confirm-p${pageNo}`);
+    return { confirmed: false, dry: false };
+  }
+
+  log('点击弹窗「确认」按钮');
+  await confirmBtn.click({ timeout: 5000 });
+  await modal.waitFor({ state: 'hidden', timeout: 15000 }).catch(() => {});
+  await settle(page, 1200);
+  const toast = await readToast(page);
+  if (toast) log('  提示：', toast);
+  return { confirmed: true, dry: false };
+}
+
+async function processStockCategory(page, { stepLabel, tabRe, tabName, shotPrefix }) {
+  log(`\n========== ${stepLabel} ==========`);
+  await ensureRegularStockPage(page);
+  await ensureTabActive(page, tabRe, tabName);
+  const pendingText = await ensureTabActive(page, /^\s*待发货/, '待发货');
+  if (/待发货\s*0\b/.test(pendingText)) {
+    log(`${tabName}「待发货」为 0，跳过${stepLabel}`);
+    return { processedPages: 0, confirmedPages: 0 };
+  }
+
+  await setRegularStockPageSize(page, 100);
+
+  let processedPages = 0;
+  let confirmedPages = 0;
+  const maxPages = CFG.minimal ? 1 : 20;
+
+  for (let pageNo = 1; pageNo <= maxPages; pageNo++) {
+    const empty = await firstVisible(page.getByText(/暂无数据|暂无待|没有数据/));
+    if (empty) {
+      log(`第 ${pageNo} 页无数据，结束${tabName}处理`);
+      break;
+    }
+
+    processedPages++;
+    const selected = CFG.minimal
+      ? await selectOneRegularStockRow(page)
+      : await selectAllRegularStockRows(page);
+    if (!selected) {
+      log(
+        CFG.minimal
+          ? `第 ${pageNo} 页未找到可加入发货台的数据，跳过${stepLabel}`
+          : `第 ${pageNo} 页未找到或未能勾选全选复选框，停止${stepLabel}`
+      );
+      await shot(page, `${shotPrefix}-no-select-p${pageNo}`);
+      break;
+    }
+    await shot(page, `${shotPrefix}-selected-p${pageNo}`);
+
+    const btn = await findBatchJoinButton(page);
+    if (!btn) {
+      log(`⚠️ 第 ${pageNo} 页未找到「批量加入发货台」按钮`);
+      await shot(page, `${shotPrefix}-no-btn-p${pageNo}`);
+      break;
+    }
+
+    if (btn.disabled) {
+      log(`第 ${pageNo} 页「批量加入发货台」不可用（可能已全部加入或无可发货项），跳过本页`);
+    } else {
+      log(`第 ${pageNo} 页点击「批量加入发货台」`);
+      await btn.el.scrollIntoViewIfNeeded().catch(() => {});
+      await btn.el.click({ timeout: 5000 });
+      const res = await confirmBatchJoinModal(page, pageNo, shotPrefix);
+      if (res.confirmed) confirmedPages++;
+      if (res.dry || CFG.minimal) break;
+    }
+
+    if (CFG.minimal) break;
+
+    const nextBtn = page.locator('li[data-testid="beast-core-pagination-next"]').first();
+    if (!(await nextBtn.isVisible().catch(() => false))) break;
+    const nextDisabled = await nextBtn
+      .evaluate((el) => /disabled/i.test(el.className || '') || el.getAttribute('aria-disabled') === 'true')
+      .catch(() => true);
+    if (nextDisabled) break;
+
+    log(`翻到${tabName}第 ${pageNo + 1} 页`);
+    await nextBtn.click({ timeout: 5000 });
+    await settle(page, 1000);
+  }
+
+  log(`✅ ${stepLabel} 完成（检查 ${processedPages} 页，确认加入 ${confirmedPages} 页）`);
+  return { processedPages, confirmedPages };
+}
+
+async function processRegularStock(page) {
+  return processStockCategory(page, {
+    stepLabel: '前置步骤 01：处理常规备货',
+    tabRe: /常规备货/,
+    tabName: '常规备货',
+    shotPrefix: 'regular-stock',
+  });
+}
+
+async function processOverseasStock(page) {
+  return processStockCategory(page, {
+    stepLabel: '前置步骤 02：处理海外备货',
+    tabRe: /海外备货/,
+    tabName: '海外备货',
+    shotPrefix: 'overseas-stock',
+  });
+}
+
 /* ------------------------------- 探测模式 ------------------------------- */
 
 async function probe(page) {
   log('=== 探测模式：只读，不做任何修改 ===');
+  if (CFG.regularStock || CFG.overseasStock) {
+    log('--- 探测前置步骤（备货建议页，只读） ---');
+    await ensureRegularStockPage(page);
+    await shot(page, 'probe-regular-stock');
+    const regInfo = await page.evaluate(() => {
+      const tabs = Array.from(document.querySelectorAll('[data-testid="beast-core-tab-itemLabel"]'))
+        .map((el) => (el.innerText || '').replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+      const btn = Array.from(document.querySelectorAll('button[data-testid="beast-core-button"]'))
+        .find((el) => (el.innerText || '').trim() === '批量加入发货台');
+      return {
+        url: location.href,
+        tabs: tabs.slice(0, 20),
+        hasBatchJoinButton: Boolean(btn),
+        batchJoinDisabled: btn ? Boolean(btn.disabled) || /disabled/i.test(btn.className || '') : null,
+      };
+    });
+    console.log(JSON.stringify(regInfo, null, 2));
+  }
   await ensureListPage(page);
   await settle(page, 1500);
   await shot(page, 'probe-list');
@@ -1129,8 +1498,20 @@ async function run(page) {
     return;
   }
 
+  if (CFG.minimal) {
+    log('=== 最小执行模式：每个步骤仅选 1 条数据跑通流程 ===');
+  }
+
+  if (CFG.regularStock) {
+    await processRegularStock(page);
+  }
+  if (CFG.overseasStock) {
+    await processOverseasStock(page);
+  }
+
   let rounds = 0;
-  for (let r = 1; r <= CFG.maxRounds; r++) {
+  const maxRounds = CFG.minimal ? 1 : CFG.maxRounds;
+  for (let r = 1; r <= maxRounds; r++) {
     log(`\n========== 第 ${r} 轮 ==========`);
     await ensureListPage(page);
     await settle(page, 800);
@@ -1191,4 +1572,13 @@ module.exports = {
   selectAllWarehouses,
   countEmptySelects,
   pickFirstOption,
+  processStockCategory,
+  processRegularStock,
+  processOverseasStock,
+  ensureTabActive,
+  setRegularStockPageSize,
+  selectAllRegularStockRows,
+  selectOneRegularStockRow,
+  findBatchJoinButton,
+  confirmBatchJoinModal,
 };

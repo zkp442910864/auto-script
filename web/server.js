@@ -13,7 +13,7 @@ const TASKS = [
   { id: 'shipping', name: '创建发货单', directory: 'shipping-auto', description: '修改实际发货数，按仓库分组创建发货单。' },
   { id: 'packing', name: '装箱发货', directory: 'packing-auto', description: '填写箱数、预约取货时间，逐单确认发货。' },
 ];
-const MODES = { probe: '快照', dry: '测试演练', auto: '正式执行', manual: '主动快照', login: '登录 / 打开页面' };
+const MODES = { probe: '快照', dry: '测试演练', minimal: '最小执行', auto: '正式执行', manual: '主动快照', login: '登录 / 打开页面' };
 const MAX_LOG_CHARS = 600000;
 
 function taskCommand(input) {
@@ -37,14 +37,32 @@ function taskCommand(input) {
   if (task.id === 'shipping') args.push('--close-browser');
   if (input.mode === 'probe') args.push('probe');
   if (input.mode === 'dry') args.push('--dry', '--debug');
+  if (input.mode === 'minimal') args.push('--minimal');
   const number = (key, fallback, min, max, flag) => {
     const value = options[key] ?? fallback;
     if (!Number.isSafeInteger(value) || value < min || value > max) throw new Error(`${key} 必须是 ${min}–${max} 的整数`);
     args.push(`--${flag}=${value}`);
   };
-  number('maxRounds', input.mode === 'auto' ? 200 : 1, 1, 10000, 'max-rounds');
+  if (input.mode === 'minimal') {
+    if (options.maxRounds !== undefined && (!Number.isSafeInteger(options.maxRounds) || options.maxRounds < 1 || options.maxRounds > 10000)) {
+      throw new Error('maxRounds 必须是 1–10000 的整数');
+    }
+    args.push('--max-rounds=1');
+  } else {
+    number('maxRounds', input.mode === 'auto' ? 200 : 1, 1, 10000, 'max-rounds');
+  }
   number('slowMo', 120, 0, 10000, 'slowmo');
-  if (task.id === 'shipping') number('fill', 99999, 1, 99999999, 'fill');
+  if (task.id === 'shipping') {
+    number('fill', 99999, 1, 99999999, 'fill');
+    if (options.regularStock !== undefined && typeof options.regularStock !== 'boolean') {
+      throw new Error('regularStock 必须是布尔值');
+    }
+    if (options.regularStock === true) args.push('--regular-stock');
+    if (options.overseasStock !== undefined && typeof options.overseasStock !== 'boolean') {
+      throw new Error('overseasStock 必须是布尔值');
+    }
+    if (options.overseasStock === true) args.push('--overseas-stock');
+  }
   if (task.id === 'packing') {
     number('boxes', 1, 1, 100000, 'boxes');
     args.push(`--profile=${path.join(ROOT, 'shipping-auto', '.pw-profile')}`);
