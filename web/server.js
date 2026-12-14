@@ -146,7 +146,7 @@ function createApp({ spawnProcess = spawn, runDir = path.join(ROOT, '.web-runs')
   }
   const server = http.createServer(async (request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');
-    response.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+    response.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; frame-ancestors 'none'; base-uri 'none'");
     try {
       const host = request.headers.host;
       // This console can execute local scripts; accept only same-origin loopback requests.
@@ -154,6 +154,37 @@ function createApp({ spawnProcess = spawn, runDir = path.join(ROOT, '.web-runs')
       if (!allowedHosts.has(host)) return json(response, 403, { error: '仅允许本机访问' });
       if (request.headers.origin && request.headers.origin !== `http://${host}`) return json(response, 403, { error: '不允许跨站请求' });
       const url = new URL(request.url, `http://${host}`);
+      const compliancePath = path.join(runDir, 'compliance.json');
+      if (url.pathname === '/api/compliance') {
+        response.setHeader('Cache-Control', 'no-store');
+        if (request.method === 'GET') {
+          return json(response, 200, fs.existsSync(compliancePath) ? JSON.parse(fs.readFileSync(compliancePath, 'utf8')) : {});
+        }
+        if (request.method !== 'POST' || request.headers['content-type']?.split(';')[0] !== 'application/json') {
+          return json(response, 415, { error: '请使用 JSON 请求' });
+        }
+        const chunks = [];
+        let bytes = 0;
+        for await (const chunk of request) {
+          bytes += chunk.length;
+          if (bytes > 14 * 1024 * 1024) return json(response, 413, { error: '图片过大' });
+          chunks.push(chunk);
+        }
+        if (current?.status === 'running') return json(response, 409, { error: '执行期间无法修改配置' });
+        let config;
+        try { config = JSON.parse(Buffer.concat(chunks).toString()); }
+        catch { return json(response, 400, { error: '配置格式错误' }); }
+        const { image, code } = config || {};
+        if (typeof code !== 'string' || code.length > 256 || typeof image !== 'string' ||
+            (image && !/^data:image\/(jpeg;base64,\/9j\/|png;base64,iVBORw0KGgo)[A-Za-z0-9+/]*={0,2}$/.test(image))) {
+          return json(response, 400, { error: '请选择 JPG、PNG 图片并检查识别码' });
+        }
+        fs.mkdirSync(runDir, { recursive: true });
+        const temp = compliancePath + '.' + randomUUID();
+        fs.writeFileSync(temp, JSON.stringify({ image, code: code.trim() }), { mode: 0o600 });
+        fs.renameSync(temp, compliancePath);
+        return json(response, 200, { saved: true });
+      }
       if (request.method === 'GET' && url.pathname === '/api/state') return json(response, 200, state());
       if (request.method === 'GET' && url.pathname === '/api/browser-check') {
         let port;
@@ -290,7 +321,7 @@ function createApp({ spawnProcess = spawn, runDir = path.join(ROOT, '.web-runs')
           // Never run a shell or accept a user-supplied executable/argument string.
           child = spawnProcess(process.execPath, command.args, {
             cwd: command.cwd,
-            env: { ...process.env, DRY: current.mode === 'dry' ? '1' : '0', DEBUG: current.mode === 'dry' ? '1' : '0', CDP: '', PROFILE: '', AUTO_BROWSER_MODE: command.browser.browserMode, AUTO_BROWSER_PORT: String(command.browser.browserPort), FORCE_COLOR: '0', NO_COLOR: '1' },
+            env: { ...process.env, AUTO_COMPLIANCE_FILE: compliancePath, DRY: current.mode === 'dry' ? '1' : '0', DEBUG: current.mode === 'dry' ? '1' : '0', CDP: '', PROFILE: '', AUTO_BROWSER_MODE: command.browser.browserMode, AUTO_BROWSER_PORT: String(command.browser.browserPort), FORCE_COLOR: '0', NO_COLOR: '1' },
             stdio: ['ignore', 'pipe', 'pipe', 'ipc'], shell: false,
           });
           child.on('message', (message) => {

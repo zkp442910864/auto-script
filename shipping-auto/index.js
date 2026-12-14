@@ -45,6 +45,8 @@
 'use strict';
 
 const fs = require('fs');
+const { handleFailures } = require('./compliance');
+const { failureSnapshot } = require('../shared/failure-snapshot');
 const path = require('path');
 const { chromium } = require('playwright-core');
 const { openBrowser, openTaskBrowser, runtimeOptions } = require('../shared/browser-session');
@@ -105,6 +107,9 @@ async function settle(page, extra = 350) {
 }
 
 async function shot(page, name) {
+  if (/compliance-|stuck|fail|abort|missing|no-modal|no-confirm|no-btn/.test(name)) {
+    return failureSnapshot(page, CFG.shotDir, name, log);
+  }
   try {
     fs.mkdirSync(CFG.shotDir, { recursive: true });
     const p = path.join(CFG.shotDir, `${name}-${Date.now()}.png`);
@@ -1316,6 +1321,7 @@ async function confirmBatchJoinModal(page, pageNo, shotPrefix = 'regular-stock')
   await settle(page, 1200);
   const toast = await readToast(page);
   if (toast) log('  提示：', toast);
+  await handleFailures(page, { minimal: CFG.minimal, log, shot });
   return { confirmed: true, dry: false };
 }
 

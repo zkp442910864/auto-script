@@ -287,12 +287,72 @@ $('#login-form').addEventListener('submit', async (event) => {
     controls();
   }
 });
+const labelCode = $('#label-code');
+const labelFile = $('#label-file');
+const labelState = $('#compliance-state');
+let labelImage = '';
+let labelReady = false;
+
+function renderLabel(saved) {
+  labelReady = saved;
+  $('#label-preview').hidden = !labelImage;
+  if (labelImage) $('#label-image').src = labelImage;
+  else $('#label-image').removeAttribute('src');
+  labelState.textContent = !saved ? '未保存' : labelImage && labelCode.value.trim() ? '已启用' : '未启用';
+}
+
+async function syncLabel(save) {
+  const panel = $('.compliance');
+  panel.inert = true;
+  labelReady = false;
+  try {
+    const response = await fetch('/api/compliance', save ? {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image: labelImage, code: labelCode.value.trim() })
+    } : {});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error);
+    if (!save) {
+      labelImage = result.image || '';
+      labelCode.value = result.code || '';
+    }
+    renderLabel(true);
+  } catch (error) {
+    labelState.textContent = '配置未同步，请重试：' + error.message;
+  } finally {
+    panel.inert = false;
+  }
+}
+syncLabel(false);
+labelCode.oninput = () => renderLabel(false);
+labelFile.onchange = () => {
+  const file = labelFile.files[0];
+  if (!file) return;
+  labelFile.value = '';
+  if (!['image/png', 'image/jpeg'].includes(file.type) || file.size > 10 * 1024 * 1024) {
+    return alert('请选择不超过 10 MB 的 JPG 或 PNG 图片');
+  }
+  const reader = new FileReader();
+  labelReady = false;
+  $('.compliance').inert = true;
+  reader.onload = () => { labelImage = reader.result; renderLabel(false); };
+  reader.onerror = () => { labelState.textContent = '读取失败，请重新选择'; };
+  reader.onloadend = () => { $('.compliance').inert = false; };
+  reader.readAsDataURL(file);
+};
+$('#label-delete').onclick = () => { labelImage = ''; renderLabel(false); syncLabel(true); };
+$('#label-save').onclick = () => syncLabel(true);
+
 document.querySelectorAll('[data-mode]').forEach((button) => button.addEventListener('click', async () => {
   if (!connected || pending || run?.status === 'running') return;
   const card = button.closest('[data-task]');
   if (!$('#browser-port').reportValidity()) return;
   const options = browserOptions();
-  for (const input of card.querySelectorAll('input')) {
+  if (card.dataset.task === 'shipping' && !labelReady && ['minimal', 'auto'].includes(button.dataset.mode)) {
+    $('.compliance').open = true;
+    return alert('请先确认商品合规配置已保存');
+  }
+  for (const input of card.querySelectorAll('input[name]')) {
     if (!input.reportValidity()) return;
     options[input.name] = input.type === 'checkbox' ? input.checked : Number(input.value);
   }

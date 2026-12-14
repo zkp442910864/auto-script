@@ -22,6 +22,14 @@
         <div class="fields"><label>实际发货数<input name="fill" type="number" min="1" max="99999999" value="99999" required><small>超出上限时，脚本自动填满</small></label><label>最多执行轮数<input name="maxRounds" type="number" min="1" max="10000" value="200" required><small>正式执行的轮数上限</small></label></div>
         <label class="checkbox"><input name="regularStock" type="checkbox" checked>前置步骤 01：是否处理常规备货（批量加入发货台）</label>
         <label class="checkbox"><input name="overseasStock" type="checkbox" checked>前置步骤 02：是否处理海外备货（批量加入发货台）</label>
+        <details class="compliance">
+          <summary>商品合规异常处理（可选） · <span id="compliance-state">读取中</span></summary>
+          <label>标签图片（JPG / PNG，最多 10 MB）<input id="label-file" type="file" accept="image/jpeg,image/png"></label>
+          <div id="label-preview" hidden><img id="label-image" alt="标签图预览"><button type="button" id="label-delete">删除图片</button></div>
+          <label>商品识别码<input id="label-code" type="text" maxlength="256" placeholder="请输入商品识别码"></label>
+          <small>两项均已保存时启用。所有商品共用此图和识别码，将替换原标签图并覆盖合规信息。</small>
+          <button type="button" id="label-save">保存配置</button>
+        </details>
         <div class="actions"><button data-mode="probe"><span>▣</span> 快照</button><button data-mode="manual">主动快照</button><button data-mode="dry"><span>▷</span> 测试</button><button data-mode="minimal"><span>◎</span> 最小执行</button><button data-mode="auto" class="primary"><span>▶</span> 正式执行</button></div>
         <p class="mode-note">快照只探测页面；测试演练 1 轮不提交；最小执行每步仅选 1 条真实跑通；正式执行会批量修改数据。</p><button class="clear-profile" data-clear="shipping">清除登录信息</button>
       </article>

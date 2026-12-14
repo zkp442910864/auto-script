@@ -79,6 +79,17 @@ async function openBrowser({ chromium, profileDir, slowMo = 120, cdp = '', brows
       args: ['--start-maximized', '--disable-blink-features=AutomationControlled'], slowMo,
     });
     page = context.pages()[0] || await context.newPage();
+    try {
+      await page.goto('chrome://settings/appearance', { waitUntil: 'domcontentloaded', timeout: 5000 });
+      const zoom = await page.evaluate(async () => {
+        await chrome.settingsPrivate.setDefaultZoom(0.8);
+        return chrome.settingsPrivate.getDefaultZoom();
+      });
+      if (Math.abs(zoom - 0.8) > 0.001) throw new Error('缩放比例未生效');
+      log('独立 Chrome 默认缩放已设为 80%');
+    } catch (error) {
+      log('无法设置 Chrome 默认缩放：' + error.message);
+    }
     await page.addInitScript(() => Object.defineProperty(navigator, 'webdriver', { get: () => undefined }));
   } else log('已连接用户浏览器：复用登录状态，在新标签页中操作。结束时仅断开连接，保留浏览器和标签页。');
 

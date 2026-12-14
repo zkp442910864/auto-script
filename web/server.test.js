@@ -19,6 +19,23 @@ async function fixture(t, spawnProcess) {
   const base = `http://127.0.0.1:${app.server.address().port}`;
   return { ...app, base, runDir, request: (body, extra = {}) => fetch(`${base}/api/run`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...extra }, body: JSON.stringify(body) }) };
 }
+test('合规配置支持单图保存、识别码前导零和删除，拒绝文件路径', async (context) => {
+  const { base } = await fixture(context);
+  const url = base + '/api/compliance';
+  const save = image => fetch(url, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ image, code: ' 00123 ' })
+  });
+  const read = async () => (await fetch(url)).json();
+  assert.deepEqual(await read(), {});
+  const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
+  assert.equal((await save(image)).status, 200);
+  assert.equal((await save('/tmp/file')).status, 400);
+  assert.deepEqual(await read(), { image, code: '00123' });
+  assert.equal((await save('')).status, 200);
+  assert.deepEqual(await read(), { image: '', code: '00123' });
+});
+
 async function waitUntil(fn) {
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {

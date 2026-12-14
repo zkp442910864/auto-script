@@ -66,6 +66,7 @@ const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright-core');
 const { openTaskBrowser, runtimeOptions } = require('../shared/browser-session');
+const { failureSnapshot } = require('../shared/failure-snapshot');
 
 /* ------------------------------ 命令行参数 ------------------------------ */
 const ARGV = process.argv.slice(2);
@@ -134,6 +135,9 @@ async function settle(page, extra = 350) {
 }
 
 async function shot(page, name) {
+  if (/fail|stuck|same-order-again/.test(name)) {
+    return failureSnapshot(page, CFG.shotDir, name, log);
+  }
   try {
     fs.mkdirSync(CFG.shotDir, { recursive: true });
     const p = path.join(CFG.shotDir, `${name}-${Date.now()}.png`);
