@@ -79,6 +79,7 @@ pub fn download_file(
     use std::io::Write;
 
     let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|e| anyhow::anyhow!("创建 HTTP 客户端失败：{e}"))?;
@@ -121,6 +122,50 @@ pub fn download_file(
     Ok(())
 }
 
+/// 校验文件是否为有效的非空 ZIP 压缩包（防止镜像返回 HTTP 200 的 HTML 错误页或截断文件）。
+pub fn validate_zip_file(path: &Path) -> anyhow::Result<()> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| anyhow::anyhow!("打开已下载文件失败：{e}"))?;
+    let archive = zip::ZipArchive::new(file)
+        .map_err(|e| anyhow::anyhow!("下载的文件不是有效的 ZIP 压缩包：{e}"))?;
+    if archive.is_empty() {
+        anyhow::bail!("下载的 ZIP 压缩包为空");
+    }
+    Ok(())
+}
+
+/// 按顺序轮流尝试多个源地址，返回第一个成功的 `(成功地址, 结果)`。
+///
+/// 任一源失败时会调用 `on_fail` 并继续尝试下一个源；全部失败时汇总所有源的错误返回。
+pub fn try_urls<T, F, A, E>(
+    urls: &[String],
+    mut attempt: F,
+    mut on_attempt: A,
+    mut on_fail: E,
+) -> anyhow::Result<(String, T)>
+where
+    F: FnMut(&str) -> anyhow::Result<T>,
+    A: FnMut(usize, usize, &str),
+    E: FnMut(usize, usize, &str, &anyhow::Error),
+{
+    if urls.is_empty() {
+        anyhow::bail!("未配置任何可用源地址");
+    }
+    let total = urls.len();
+    let mut errors: Vec<String> = Vec::with_capacity(total);
+    for (idx, url) in urls.iter().enumerate() {
+        on_attempt(idx + 1, total, url);
+        match attempt(url) {
+            Ok(val) => return Ok((url.clone(), val)),
+            Err(err) => {
+                on_fail(idx + 1, total, url, &err);
+                errors.push(format!("[{}/{}] {url}：{err}", idx + 1, total));
+            }
+        }
+    }
+    anyhow::bail!("所有 {total} 个源均失败：\n{}", errors.join("\n"))
+}
+
 /// 安装业务依赖：在业务目录执行 `npm run setup`（幂等可重跑）。
 ///
 /// 前提是业务目录已有 `package.json`（首次初始化在拉取代码之后才会调用）。
@@ -137,4 +182,77 @@ pub fn install_dependencies_blocking(app: &AppHandle, dir: &Path) -> anyhow::Res
         Err(e) => service::append_log_line(app, &format!("[setup] 业务依赖安装失败：{e:#}")),
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn try_urls_falls_back_to_next_source_on_failure() {
+        let urls = vec![
+            "https://src1.example/a".to_string(),
+            "https://src2.example/a".to_string(),
+            "https://src3.example/a".to_string(),
+        ];
+        let mut tried = Vec::new();
+        let mut failed = Vec::new();
+
+        let (used, val) = try_urls(
+            &urls,
+            |url| {
+                if url.contains("src2") {
+                    Ok("ok-from-2")
+                } else {
+                    anyhow::bail!("timeout")
+                }
+            },
+            |idx, total, url| tried.push((idx, total, url.to_string())),
+            |idx, total, url, _| failed.push((idx, total, url.to_string())),
+        )
+        .expect("第二个源应成功");
+
+        assert_eq!(used, "https://src2.example/a");
+        assert_eq!(val, "ok-from-2");
+        assert_eq!(tried.len(), 2);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].2, "https://src1.example/a");
+    }
+
+    #[test]
+    fn try_urls_reports_all_errors_when_exhausted() {
+        let urls = vec![
+            "https://src1.example/a".to_string(),
+            "https://src2.example/a".to_string(),
+        ];
+        let err = try_urls::<(), _, _, _>(
+            &urls,
+            |url| anyhow::bail!("boom {url}"),
+            |_, _, _| {},
+            |_, _, _, _| {},
+        )
+        .expect_err("全部失败应返回错误");
+        let msg = err.to_string();
+        assert!(msg.contains("所有 2 个源均失败"), "{msg}");
+        assert!(msg.contains("src1.example"), "{msg}");
+        assert!(msg.contains("src2.example"), "{msg}");
+    }
+
+    #[test]
+    fn validate_zip_file_rejects_html_and_accepts_valid_zip() {
+        let html = tempfile::NamedTempFile::new().expect("创建临时文件");
+        std::fs::write(html.path(), "<!DOCTYPE html><html>error</html>").expect("写 HTML");
+        assert!(validate_zip_file(html.path()).is_err(), "HTML 页必须被拒绝");
+
+        let zip_tmp = tempfile::NamedTempFile::new().expect("创建临时 zip");
+        {
+            let mut writer = zip::ZipWriter::new(zip_tmp.reopen().expect("重开文件"));
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("package.json", opts).expect("写条目");
+            writer.write_all(b"{\"version\":\"1.0.0\"}").expect("写内容");
+            writer.finish().expect("结束 zip");
+        }
+        assert!(validate_zip_file(zip_tmp.path()).is_ok(), "合法 zip 应通过校验");
+    }
 }

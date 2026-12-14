@@ -149,6 +149,8 @@
 - 源码包：`https://github.com/zkp442910864/auto-script/archive/refs/heads/main.zip`
 - 版本探针：`https://raw.githubusercontent.com/zkp442910864/auto-script/main/package.json`
 
+为避免国内直连 GitHub 失败，检查更新与下载源码包均支持**多源按顺序轮流回退**（`config::raw_package_json_urls()` / `config::archive_zip_urls()`）：先尝试 GitHub 直连，失败（含网络失败、超时、或镜像返回非法的 HTML/损坏 ZIP）后自动依次切换 `ghfast.top`、`gh-proxy.com`、`hk.gh-proxy.com`、`gh-proxy.org`（版本探针还额外回退到 `fastly.jsdelivr.net` / `cdn.jsdelivr.net`）。
+
 `perform_update` 的顺序：
 
 1. 清理上次更新被中断残留的临时文件（同目录下形如 `.<文件名>.autoupdate.tmp`）。

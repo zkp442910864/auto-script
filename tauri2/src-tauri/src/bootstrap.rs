@@ -391,37 +391,53 @@ pub fn fetch_code_blocking(app: &AppHandle, dir: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(&staging)
         .map_err(|e| anyhow::anyhow!("创建中转目录失败（{}）：{e}", staging.display()))?;
 
-    let url = config::archive_zip_url();
-    log(app, &format!("下载业务代码：{url}"));
+    let urls = config::archive_zip_urls();
     let zip_file = tempfile::Builder::new()
         .prefix("auto-console-bootstrap-")
         .suffix(".zip")
         .tempfile()
         .map_err(|e| anyhow::anyhow!("创建临时文件失败：{e}"))?;
 
-    // 下载（带字节进度）
+    // 下载（带字节进度，多源按顺序轮流回退）
     let last_logged = std::cell::Cell::new(u8::MAX);
-    proc_util::download_file(&url, zip_file.path(), &|done, total| {
-        let pct = if total > 0 {
-            ((done.saturating_mul(100)) / total).min(100) as u8
-        } else {
-            0
-        };
-        set_stage(
-            app,
-            Stage::FetchingCode,
-            format!(
-                "正在下载业务代码（{} / {}）",
-                config::format_size(done),
-                config::format_size(total)
-            ),
-            Some(pct / 2), // 下载占整体进度的前半程
-        );
-        if pct % 25 == 0 && last_logged.get() != pct {
-            last_logged.set(pct);
-            log(app, &format!("下载进度 {pct}%"));
-        }
-    })?;
+    proc_util::try_urls(
+        &urls,
+        |url| {
+            last_logged.set(u8::MAX);
+            proc_util::download_file(url, zip_file.path(), &|done, total| {
+                let pct = if total > 0 {
+                    ((done.saturating_mul(100)) / total).min(100) as u8
+                } else {
+                    0
+                };
+                set_stage(
+                    app,
+                    Stage::FetchingCode,
+                    format!(
+                        "正在下载业务代码（{} / {}）",
+                        config::format_size(done),
+                        config::format_size(total)
+                    ),
+                    Some(pct / 2), // 下载占整体进度的前半程
+                );
+                if pct % 25 == 0 && last_logged.get() != pct {
+                    last_logged.set(pct);
+                    log(app, &format!("下载进度 {pct}%"));
+                }
+            })?;
+            proc_util::validate_zip_file(zip_file.path())
+        },
+        |idx, total, url| {
+            log(app, &format!("下载业务代码（源 {idx}/{total}）：{url}"));
+        },
+        |idx, total, _url, err| {
+            if idx < total {
+                log(app, &format!("源 {idx}/{total} 下载失败（{err}），尝试下一个源..."));
+            } else {
+                log(app, &format!("源 {idx}/{total} 下载失败（{err}）。"));
+            }
+        },
+    )?;
     log(app, "下载完成。");
 
     // 解压（复用更新模块的安全解压：路径穿越防护 + 顶层目录剥离）

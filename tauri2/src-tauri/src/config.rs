@@ -21,6 +21,13 @@ use tauri::{AppHandle, Manager};
 pub const REPO_URL: &str = "https://github.com/zkp442910864/auto-script";
 /// 使用的分支。
 pub const BRANCH: &str = "main";
+/// GitHub 加速镜像前缀列表（主地址直连失败时按顺序轮流回退）。
+pub const GITHUB_MIRROR_PREFIXES: &[&str] = &[
+    "https://ghfast.top/",
+    "https://gh-proxy.com/",
+    "https://hk.gh-proxy.com/",
+    "https://gh-proxy.org/",
+];
 /// 首选服务端口；被占用时自动向上寻找空闲端口。
 pub const DEFAULT_PORT: u16 = 3000;
 /// 判定「业务代码是否就绪」的入口文件（相对业务目录）。
@@ -81,6 +88,37 @@ pub fn archive_zip_url() -> String {
         "{}/archive/refs/heads/{BRANCH}.zip",
         normalize_repo_url(REPO_URL)
     )
+}
+
+/// 远端 `package.json` 候选源列表（按优先级顺序：GitHub 直连 → 镜像代理 → jsDelivr CDN）。
+pub fn raw_package_json_urls() -> Vec<String> {
+    let primary = raw_package_json_url();
+    let mut urls = Vec::with_capacity(1 + GITHUB_MIRROR_PREFIXES.len() + 2);
+    urls.push(primary.clone());
+    for prefix in GITHUB_MIRROR_PREFIXES {
+        urls.push(format!("{prefix}{primary}"));
+    }
+    let base = normalize_repo_url(REPO_URL);
+    if let Some(rest) = base.strip_prefix("https://github.com/") {
+        urls.push(format!(
+            "https://fastly.jsdelivr.net/gh/{rest}@{BRANCH}/package.json"
+        ));
+        urls.push(format!(
+            "https://cdn.jsdelivr.net/gh/{rest}@{BRANCH}/package.json"
+        ));
+    }
+    urls
+}
+
+/// 源码压缩包候选源列表（按优先级顺序：GitHub 直连 → 镜像代理）。
+pub fn archive_zip_urls() -> Vec<String> {
+    let primary = archive_zip_url();
+    let mut urls = Vec::with_capacity(1 + GITHUB_MIRROR_PREFIXES.len());
+    urls.push(primary.clone());
+    for prefix in GITHUB_MIRROR_PREFIXES {
+        urls.push(format!("{prefix}{primary}"));
+    }
+    urls
 }
 
 /// 把字节数格式化为人类可读文本（下载进度提示用）。
@@ -144,6 +182,24 @@ mod tests {
             archive_zip_url(),
             "https://github.com/zkp442910864/auto-script/archive/refs/heads/main.zip"
         );
+    }
+
+    #[test]
+    fn fallback_url_lists_start_with_primary_and_include_mirrors() {
+        let pkg_urls = raw_package_json_urls();
+        assert!(pkg_urls.len() >= 1 + GITHUB_MIRROR_PREFIXES.len() + 2);
+        assert_eq!(pkg_urls[0], raw_package_json_url());
+        assert!(pkg_urls.iter().any(|u| u.starts_with("https://ghfast.top/")));
+        assert!(pkg_urls
+            .iter()
+            .any(|u| u.starts_with("https://fastly.jsdelivr.net/gh/")));
+        assert!(pkg_urls.iter().all(|u| u.ends_with("/package.json")));
+
+        let zip_urls = archive_zip_urls();
+        assert_eq!(zip_urls.len(), 1 + GITHUB_MIRROR_PREFIXES.len());
+        assert_eq!(zip_urls[0], archive_zip_url());
+        assert!(zip_urls.iter().any(|u| u.starts_with("https://gh-proxy.com/")));
+        assert!(zip_urls.iter().all(|u| u.ends_with("/main.zip")));
     }
 
     #[test]

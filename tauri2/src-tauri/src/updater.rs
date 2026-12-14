@@ -103,6 +103,7 @@ fn emit_log(app: &AppHandle, line: &str) {
 /// 构造 HTTP 客户端。
 fn http_client(timeout: Duration) -> anyhow::Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
+        .connect_timeout(timeout.min(Duration::from_secs(8)))
         .timeout(timeout)
         .build()
         .map_err(|e| anyhow::anyhow!("创建 HTTP 客户端失败：{e}"))
@@ -110,12 +111,22 @@ fn http_client(timeout: Duration) -> anyhow::Result<reqwest::blocking::Client> {
 
 /// 同步 GET 文本。
 fn fetch_text(url: &str) -> anyhow::Result<String> {
-    http_client(Duration::from_secs(30))?
+    http_client(Duration::from_secs(15))?
         .get(url)
         .send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.text())
         .map_err(|e| anyhow::anyhow!("网络请求失败：{e}"))
+}
+
+/// 从远端 `package.json` 文本中解析 `version` 字段。
+fn parse_package_version(body: &str) -> anyhow::Result<String> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .map_err(|e| anyhow::anyhow!("远端 package.json 格式无效：{e}"))?
+        .get("version")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| anyhow::anyhow!("远端 package.json 缺少 version 字段"))
 }
 
 /// 归一化仓库地址已移入 [`config`]（仓库地址现在是写死的常量）。
@@ -719,13 +730,24 @@ fn check_update_blocking(app: &AppHandle) -> anyhow::Result<UpdateInfo> {
         });
     }
     let local = read_local_version(&dir);
-    let url = config::raw_package_json_url();
-    emit_log(app, &format!("检查更新：{url}"));
-    let body = fetch_text(&url)?;
-    let remote = serde_json::from_str::<serde_json::Value>(&body)
-        .ok()
-        .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(|s| s.to_string()))
-        .ok_or_else(|| anyhow::anyhow!("远端 package.json 缺少 version 字段"))?;
+    let urls = config::raw_package_json_urls();
+    let (_, remote) = proc_util::try_urls(
+        &urls,
+        |url| {
+            let body = fetch_text(url)?;
+            parse_package_version(&body)
+        },
+        |idx, total, url| {
+            emit_log(app, &format!("检查更新（源 {idx}/{total}）：{url}"));
+        },
+        |idx, total, _url, err| {
+            if idx < total {
+                emit_log(app, &format!("源 {idx}/{total} 失败（{err}），尝试下一个源..."));
+            } else {
+                emit_log(app, &format!("源 {idx}/{total} 失败（{err}）。"));
+            }
+        },
+    )?;
     let has_update = compare_versions(&remote, &local) == Ordering::Greater;
     Ok(UpdateInfo {
         has_update,
@@ -749,17 +771,32 @@ fn perform_update_blocking(app: &AppHandle) -> anyhow::Result<()> {
     cleanup_stale_temp_files(app, &dir);
 
     // 1. 下载 zip（NamedTempFile：文件名不可预测，drop 时自动清理）
-    let zip_url = config::archive_zip_url();
-    emit_log(app, &format!("开始下载更新包：{zip_url}"));
+    let zip_urls = config::archive_zip_urls();
     let tmp_zip = tempfile::Builder::new()
         .prefix("auto-console-update-")
         .suffix(".zip")
         .tempfile()
         .map_err(|e| anyhow::anyhow!("创建临时文件失败：{e}"))?;
-    proc_util::download_file(&zip_url, tmp_zip.path(), &|done, total| {
-        let pct = if total > 0 { done.saturating_mul(100) / total } else { 0 };
-        emit_log(app, &format!("下载进度 {pct}%"));
-    })?;
+    let (zip_url, ()) = proc_util::try_urls(
+        &zip_urls,
+        |url| {
+            proc_util::download_file(url, tmp_zip.path(), &|done, total| {
+                let pct = if total > 0 { done.saturating_mul(100) / total } else { 0 };
+                emit_log(app, &format!("下载进度 {pct}%"));
+            })?;
+            proc_util::validate_zip_file(tmp_zip.path())
+        },
+        |idx, total, url| {
+            emit_log(app, &format!("开始下载更新包（源 {idx}/{total}）：{url}"));
+        },
+        |idx, total, _url, err| {
+            if idx < total {
+                emit_log(app, &format!("源 {idx}/{total} 下载失败（{err}），尝试下一个源..."));
+            } else {
+                emit_log(app, &format!("源 {idx}/{total} 下载失败（{err}）。"));
+            }
+        },
+    )?;
     emit_log(app, "下载完成，正在解压 ...");
 
     // 2. 解压到临时目录（带路径穿越防护与顶层目录剥离）
@@ -1600,5 +1637,17 @@ mod tests {
         // URL 构造已收敛到 config（零配置常量），这里只锁定「与常量一致」
         assert!(config::raw_package_json_url().ends_with("/main/package.json"));
         assert!(config::archive_zip_url().ends_with("/main.zip"));
+        assert!(config::raw_package_json_urls().len() > 1);
+        assert!(config::archive_zip_urls().len() > 1);
+    }
+
+    #[test]
+    fn parse_package_version_rejects_html_and_missing_field() {
+        assert_eq!(
+            parse_package_version(r#"{"name":"auto","version":"1.2.3"}"#).expect("应解析出版本号"),
+            "1.2.3"
+        );
+        assert!(parse_package_version("<!DOCTYPE html><html>blocked</html>").is_err());
+        assert!(parse_package_version(r#"{"name":"auto"}"#).is_err());
     }
 }
