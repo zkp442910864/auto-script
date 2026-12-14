@@ -94,6 +94,8 @@ npm run auto:reuse
 | `--profile=<dir>` | `PROFILE` | `../shipping-auto/.pw-profile` | Chrome 配置目录，默认与前置登录和创建发货单共用 |
 | `--cdp=http://127.0.0.1:9222` | `CDP` | 空 | 复用已开调试端口的 Chrome |
 | `--keep-open` | — | 关 | 跑完不关浏览器（默认关掉，好让脚本正常退出） |
+| `--print-pack-labels` | `PRINT_PACK_LABELS=1` | 关 | 装箱前批量打印打包标签，控制台默认勾选，已打印时跳过，演练取消二次确认 |
+| `--minimal` | `MINIMAL=1` | 关 | 真实提交，打印仅选首条且不翻页，装箱限一轮 |
 | `--dry` | `DRY=1` | 关 | 演练，不点「确认发货」 |
 | `--debug` | `DEBUG=1` | 关 | 详细日志（含每次状态轮询的变化） |
 | `probe` | — | — | 子命令式开关，进探测模式 |

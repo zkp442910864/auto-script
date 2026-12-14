@@ -1,5 +1,7 @@
 # 项目说明
 
+接手时先读 [2026-12-14 项目交接](docs/2026-12-14.md)，再用 `git log --oneline afb99fb..HEAD` 和 `git status --short` 补齐归档后的变化。本文维护长期约束。
+
 这是本机发货自动化项目。`shipping-auto/index.js` 操作跨境卖货的发货台，修改实际发货数并按仓库创建发货单；`packing-auto/index.js` 操作发货单列表，填写箱数、预约取货并确认发货。详细页面选择器、模式行为和已知限制见各目录 `docs.md`。
 
 ## Web 控制台
