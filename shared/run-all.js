@@ -40,7 +40,7 @@ function runStep(name, cwd, args, { onChild, credentials = null } = {}) {
     onChild?.(child);
     child.on('message', (message) => {
       if (!message || typeof message !== 'object') return;
-      if (message.type === 'browser-session' || message.type === 'login-saved') {
+      if (message.type === 'browser-session' || message.type === 'login-saved' || message.type === 'task-phase') {
         process.send?.(message);
       }
       if (message.type === 'login-input-ready') {

@@ -71,6 +71,12 @@ function discoverBrowser(port = 9222) {
 
 const LOGIN_URL_RE = /login|passport|sign/i;
 
+function reportTaskPhase(phase, reason = '') {
+  try {
+    process.send?.({ type: 'task-phase', phase, ...(reason ? { reason } : {}) });
+  } catch {}
+}
+
 function receiveCredentials(timeoutMs = 3000) {
   if (!process.send || !process.connected) return Promise.resolve(null);
   return new Promise((resolve) => {
@@ -183,6 +189,25 @@ async function openBrowser({ chromium, profileDir, slowMo = 120, cdp = '', brows
     info: { mode: attached ? 'attached' : 'profile', headless: isHeadless, fallbackReason },
     pages: () => attached ? [...taskPages].filter((item) => !item.isClosed()) : session.context.pages(),
   };
+  session.recreatePage = async ({ defaultTimeout = 20000, onDialog } = {}) => {
+    const prev = session.page;
+    const next = await session.context.newPage();
+    if (attached) {
+      taskPages.add(next);
+      taskPages.delete(prev);
+    }
+    if (typeof defaultTimeout === 'number' && defaultTimeout > 0) {
+      next.setDefaultTimeout?.(defaultTimeout);
+    }
+    if (typeof onDialog === 'function') {
+      next.on?.('dialog', onDialog);
+    }
+    if (prev && prev !== next && !prev.isClosed?.()) {
+      await prev.close().catch(() => {});
+    }
+    session.page = next;
+    return next;
+  };
   const close = () => {
     if (!closing) {
       session.context.removeListener('page', watchPage);
@@ -263,7 +288,12 @@ async function openBrowser({ chromium, profileDir, slowMo = 120, cdp = '', brows
       await session.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch((error) => log('导航异常：', error.message));
     }
     log('⚠️ 请在打开的浏览器窗口里手动完成登录（最长等 5 分钟）…');
-    await session.page.waitForURL((u) => !LOGIN_URL_RE.test(u.toString()), { timeout: loginTimeoutMs });
+    reportTaskPhase('waiting-human', '等待手动登录');
+    try {
+      await session.page.waitForURL((u) => !LOGIN_URL_RE.test(u.toString()), { timeout: loginTimeoutMs });
+    } finally {
+      reportTaskPhase('running');
+    }
     await markSaved();
     log('登录完成，继续。');
     await session.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch((error) => log('导航异常：', error.message));
@@ -302,4 +332,4 @@ async function openTaskBrowser(options) {
   } catch (error) { remove(); throw error; }
 }
 
-module.exports = { browserOptions, runtimeOptions, discoverBrowser, receiveCredentials, isLoginRequired, openBrowser, openTaskBrowser };
+module.exports = { browserOptions, runtimeOptions, discoverBrowser, receiveCredentials, isLoginRequired, reportTaskPhase, openBrowser, openTaskBrowser };

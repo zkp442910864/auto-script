@@ -83,7 +83,14 @@ function taskCommand(input) {
   return { task, args, cwd: path.join(ROOT, task.directory), ...(input.mode !== 'manual' ? { credentials } : {}), browser };
 }
 
-function createApp({ spawnProcess = spawn, runDir = path.join(ROOT, '.web-runs'), profileRoot = ROOT, checkBrowser = discoverBrowser } = {}) {
+function createApp({
+  spawnProcess = spawn,
+  runDir = path.join(ROOT, '.web-runs'),
+  profileRoot = ROOT,
+  checkBrowser = discoverBrowser,
+  stallTimeoutMs = Number(process.env.AUTO_STALL_TIMEOUT_MS || 120000),
+  forceKillTimeoutMs = Number(process.env.AUTO_FORCE_KILL_TIMEOUT_MS || 8000),
+} = {}) {
   const clients = new Set();
   const instance = randomUUID();
   let revision = 0;
@@ -92,6 +99,17 @@ function createApp({ spawnProcess = spawn, runDir = path.join(ROOT, '.web-runs')
   let closing = false;
   let snapshotPending = null;
   let shuttingDown = null;
+  let activeCleanupTimers = null;
+  function scheduleForceKill(targetChild) {
+    if (!targetChild || !Number.isFinite(forceKillTimeoutMs) || forceKillTimeoutMs <= 0) return null;
+    const timer = setTimeout(() => {
+      if (child !== targetChild) return;
+      append('system', `\n⚠️ 进程在 ${Math.max(1, Math.round(forceKillTimeoutMs / 1000))} 秒内未响应停止信号，正在强制终止（SIGKILL）…\n`);
+      try { targetChild.kill('SIGKILL'); } catch {}
+    }, forceKillTimeoutMs);
+    timer.unref?.();
+    return timer;
+  }
   function profiles() {
     // Chrome creates a Cookies database even when nobody has logged in. Only
     // treat a successfully observed authenticated session as saved login data.
@@ -277,6 +295,8 @@ function createApp({ spawnProcess = spawn, runDir = path.join(ROOT, '.web-runs')
         if (current.stopRequested) return json(response, 202, { status: 'stopping' });
         if (!child.kill('SIGTERM')) return json(response, 409, { error: '进程已退出，正在等待清理' });
         current.stopRequested = true;
+        activeCleanupTimers?.clearWatchdog();
+        activeCleanupTimers?.armForceKill(child);
         append('system', '\n已请求停止，正在等待脚本和浏览器退出…\n');
         revision++;
         broadcast('state', state());
@@ -310,9 +330,49 @@ function createApp({ spawnProcess = spawn, runDir = path.join(ROOT, '.web-runs')
         broadcast('state', state());
         append('system', `开始执行：${command.task.name} · ${MODES[current.mode]}\n$ ${current.command}\n\n`);
         let finished = false;
+        let watchdogTimer = null;
+        let forceKillTimer = null;
+        let waitingHuman = false;
+        const watchdogEnabled = !['login', 'manual'].includes(current.mode) && Number.isFinite(stallTimeoutMs) && stallTimeoutMs > 0;
+        const clearWatchdog = () => {
+          if (watchdogTimer) {
+            clearTimeout(watchdogTimer);
+            watchdogTimer = null;
+          }
+        };
+        const clearForceKill = () => {
+          if (forceKillTimer) {
+            clearTimeout(forceKillTimer);
+            forceKillTimer = null;
+          }
+        };
+        const armForceKill = (targetChild) => {
+          if (forceKillTimer) return;
+          forceKillTimer = scheduleForceKill(targetChild);
+        };
+        const resetWatchdog = () => {
+          clearWatchdog();
+          if (!watchdogEnabled || finished || waitingHuman || current.stopRequested || !child) return;
+          const watchedChild = child;
+          watchdogTimer = setTimeout(() => {
+            watchdogTimer = null;
+            if (finished || waitingHuman || current.stopRequested || child !== watchedChild) return;
+            current.stalled = true;
+            append('system', `\n⚠️ 任务已超过 ${Math.max(1, Math.round(stallTimeoutMs / 1000))} 秒无日志输出，疑似卡死，正在终止进程…\n`);
+            revision++;
+            broadcast('state', state());
+            try { watchedChild.kill('SIGTERM'); } catch {}
+            armForceKill(watchedChild);
+          }, stallTimeoutMs);
+          watchdogTimer.unref?.();
+        };
+        activeCleanupTimers = { clearWatchdog, clearForceKill, armForceKill };
         const finish = (code, signal) => {
           if (finished) return;
           finished = true;
+          clearWatchdog();
+          clearForceKill();
+          activeCleanupTimers = null;
           snapshotPending?.done({ error: '快照会话已结束' });
           append('system', `\n进程已结束，退出码：${code ?? '无'}${signal ? `，信号：${signal}` : ''}\n`);
           current.status = current.stopRequested ? 'stopped' : code === 0 ? 'succeeded' : 'failed';
@@ -329,11 +389,21 @@ function createApp({ spawnProcess = spawn, runDir = path.join(ROOT, '.web-runs')
             env: { ...process.env, AUTO_COMPLIANCE_FILE: compliancePath, DRY: current.mode === 'dry' ? '1' : '0', DEBUG: current.mode === 'dry' ? '1' : '0', CDP: '', PROFILE: '', AUTO_BROWSER_MODE: command.browser.browserMode, AUTO_BROWSER_PORT: String(command.browser.browserPort), AUTO_BROWSER_HEADLESS: command.browser.headless && current.mode !== 'login' && current.mode !== 'manual' ? '1' : '0', AUTO_BROWSER_ZOOM: String(command.browser.defaultZoom), FORCE_COLOR: '0', NO_COLOR: '1' },
             stdio: ['ignore', 'pipe', 'pipe', 'ipc'], shell: false,
           });
+          resetWatchdog();
           child.on('message', (message) => {
             if (!message || typeof message !== 'object') return;
             if (message.type === 'browser-session' && ['attached', 'profile'].includes(message.mode)) {
               current.browser = { mode: message.mode, ...(typeof message.headless === 'boolean' ? { headless: message.headless } : {}), fallbackReason: typeof message.fallbackReason === 'string' ? message.fallbackReason.slice(0, 200) : '' };
               revision++; broadcast('state', state());
+            }
+            if (message.type === 'task-phase') {
+              if (message.phase === 'waiting-human') {
+                waitingHuman = true;
+                clearWatchdog();
+              } else if (message.phase === 'running') {
+                waitingHuman = false;
+                resetWatchdog();
+              }
             }
             if (message.type === 'login-input-ready' && command.credentials) {
               const credentials = command.credentials;
@@ -342,6 +412,7 @@ function createApp({ spawnProcess = spawn, runDir = path.join(ROOT, '.web-runs')
                 if (error && !finished) {
                   append('stderr', '登录信息传递失败，请停止后重试。\n');
                   child?.kill('SIGTERM');
+                  armForceKill(child);
                 }
               });
             }
@@ -352,7 +423,10 @@ function createApp({ spawnProcess = spawn, runDir = path.join(ROOT, '.web-runs')
           });
           for (const stream of ['stdout', 'stderr']) {
             child[stream].setEncoding('utf8');
-            child[stream].on('data', (value) => append(stream, value));
+            child[stream].on('data', (value) => {
+              resetWatchdog();
+              append(stream, value);
+            });
           }
           child.on('error', (error) => append('stderr', `启动失败：${error.message}\n`));
           // close fires after both output streams drain, unlike exit.
@@ -379,8 +453,14 @@ function createApp({ spawnProcess = spawn, runDir = path.join(ROOT, '.web-runs')
     closing = true;
     for (const response of clients) response.end();
     const stopped = child ? new Promise((resolve) => {
-      child.once('close', resolve);
-      child.kill('SIGTERM');
+      const target = child;
+      activeCleanupTimers?.clearWatchdog();
+      const killTimer = scheduleForceKill(target);
+      target.once('close', () => {
+        if (killTimer) clearTimeout(killTimer);
+        resolve();
+      });
+      try { target.kill('SIGTERM'); } catch { resolve(); }
     }) : Promise.resolve();
     const closed = new Promise((resolve) => {
       server.close(resolve);

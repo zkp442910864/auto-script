@@ -65,8 +65,9 @@
 const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright-core');
-const { openTaskBrowser, receiveCredentials, runtimeOptions } = require('../shared/browser-session');
+const { openTaskBrowser, receiveCredentials, reportTaskPhase, runtimeOptions } = require('../shared/browser-session');
 const { failureSnapshot } = require('../shared/failure-snapshot');
+const { assertPageAlive, isPageClosedError, PostCommitStallError, recoverPage, runWithRecovery } = require('../shared/page-recovery');
 
 /* ------------------------------ 命令行参数 ------------------------------ */
 const ARGV = process.argv.slice(2);
@@ -192,13 +193,23 @@ async function readToast(page) {
 /* ------------------------------- 登录/导航 ------------------------------- */
 
 async function ensureListPage(page) {
+  assertPageAlive(page, '打开发货单列表');
   log(`打开发货单列表：${CFG.url}`);
-  await page.goto(CFG.url, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch((e) => log('导航异常：', e.message));
+  await page.goto(CFG.url, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch((e) => {
+    if (isPageClosedError(e)) throw e;
+    log('导航异常：', e.message);
+  });
+  assertPageAlive(page, '打开发货单列表');
   await settle(page, 1200);
 
   if (/login|passport|sign/i.test(page.url())) {
     log('⚠️ 未登录，请在打开的浏览器窗口里手动完成登录（最长等 5 分钟）…');
-    await page.waitForURL((u) => !/login|passport|sign/i.test(u.toString()), { timeout: 300000 });
+    reportTaskPhase('waiting-human', '等待手动登录');
+    try {
+      await page.waitForURL((u) => !/login|passport|sign/i.test(u.toString()), { timeout: 300000 });
+    } finally {
+      reportTaskPhase('running');
+    }
     log('登录完成，继续。');
     await page.goto(CFG.url, { waitUntil: 'domcontentloaded', timeout: 90000 });
     await settle(page, 1200);
@@ -838,7 +849,7 @@ async function setPickupNearest(page) {
 }
 
 /** 点「确认发货」并确认抽屉关掉 */
-async function submitDrawer(page, needPickup = true) {
+async function submitDrawer(page, needPickup = true, { onBeforeCommit } = {}) {
   // 提交前体检
   const boxes = await fieldState(page, SEL.boxNum);
   let bad = !boxes.value;
@@ -872,6 +883,7 @@ async function submitDrawer(page, needPickup = true) {
   }
 
   log('点击「确认发货」');
+  onBeforeCommit?.();
   await btn.click({ timeout: 15000 });
 
   // 在整个提交等待期轮询二次确认，兼容异步加载；每次提交最多确认一次。
@@ -984,7 +996,7 @@ async function findBatchPrintPackLabelButton(page) {
   return { el: btn, disabled };
 }
 
-async function confirmBatchPrintPackLabelFlow(page, pageNo) {
+async function confirmBatchPrintPackLabelFlow(page, pageNo, { onBeforeCommit } = {}) {
   const orderModalLocator = page
     .locator('[data-testid="beast-core-modal"], [role="dialog"]')
     .filter({ hasText: /请选择打包标签打印顺序/ });
@@ -1097,6 +1109,7 @@ async function confirmBatchPrintPackLabelFlow(page, pageNo) {
   }
 
   log('点击二次确认「确认」按钮');
+  onBeforeCommit?.();
   await confirmBtn.click({ timeout: 5000 });
   await confirmPop.waitFor({ state: 'hidden', timeout: 15000 }).catch(() => {});
   await orderModal.waitFor({ state: 'hidden', timeout: 15000 }).catch(() => {});
@@ -1107,20 +1120,37 @@ async function confirmBatchPrintPackLabelFlow(page, pageNo) {
   return { confirmed: true, dry: false };
 }
 
-async function processBatchPrintPackLabels(page) {
+async function processBatchPrintPackLabels(page, { session = null, setPage, onDialog } = {}) {
+  let activePage = page;
+  const updatePage = (next) => {
+    activePage = next;
+    setPage?.(next);
+  };
+  const recoveryBase = {
+    session,
+    getPage: () => activePage,
+    setPage: updatePage,
+    targetUrl: CFG.url,
+    shotDir: CFG.shotDir,
+    log,
+    onDialog,
+  };
   log('\n========== 前置步骤 01：批量打印商品打包标签 ==========');
-  await ensureListPage(page);
-  await settle(page, 900);
-
-  const empty0 = await firstVisible(page.getByText(/暂无数据|暂无待|没有数据/));
-  const rows0 = await collectRows(page);
-  if (empty0 || !rows0.length) {
+  const hasRows = await runWithRecovery(async (ctx) => {
+    const p = ctx.page;
+    await ensureListPage(p);
+    await settle(p, 900);
+    const empty0 = await firstVisible(p.getByText(/暂无数据|暂无待|没有数据/));
+    const rows0 = await collectRows(p);
+    if (empty0 || !rows0.length) return false;
+    if (!CFG.minimal) {
+      await setPackListPageSize(p, 100);
+    }
+    return true;
+  }, { ...recoveryBase, label: '批量打印打包标签·页面准备', stage: 'print-labels-init', stepTimeoutMs: 120000 });
+  if (!hasRows) {
     log('列表无待装箱发货单，跳过前置步骤 01');
     return { processedPages: 0, confirmedPages: 0 };
-  }
-
-  if (!CFG.minimal) {
-    await setPackListPageSize(page, 100);
   }
 
   let processedPages = 0;
@@ -1128,64 +1158,86 @@ async function processBatchPrintPackLabels(page) {
   const maxPages = CFG.minimal ? 1 : 20;
 
   for (let pageNo = 1; pageNo <= maxPages; pageNo++) {
-    const empty = await firstVisible(page.getByText(/暂无数据|暂无待|没有数据/));
-    const rows = await collectRows(page);
-    if (empty || !rows.length) {
-      log(`第 ${pageNo} 页无数据，结束批量打印商品打包标签`);
-      break;
-    }
+    let outcome;
+    try {
+      outcome = await runWithRecovery(async (ctx) => {
+        const p = ctx.page;
+        assertPageAlive(p, `批量打印打包标签第 ${pageNo} 页`);
+        if (ctx.attempt > 0) {
+          await ensureListPage(p);
+          await settle(p, 900);
+          if (!CFG.minimal) await setPackListPageSize(p, 100);
+        }
+        const empty = await firstVisible(p.getByText(/暂无数据|暂无待|没有数据/));
+        const rows = await collectRows(p);
+        if (empty || !rows.length) {
+          log(`第 ${pageNo} 页无数据，结束批量打印商品打包标签`);
+          return { stop: true };
+        }
 
-    processedPages++;
-    await clearSelection(page);
+        await clearSelection(p);
 
-    let selected = false;
-    if (CFG.minimal) {
-      const target = rows[0];
-      selected = await selectRow(page, target);
-      if (selected) {
-        log(`[最小执行] 已勾选第 1 条发货单：${target.fh}${target.wb ? ' / ' + target.wb : ''}`);
+        let selected = false;
+        if (CFG.minimal) {
+          const target = rows[0];
+          selected = await selectRow(p, target);
+          if (selected) {
+            log(`[最小执行] 已勾选第 1 条发货单：${target.fh}${target.wb ? ' / ' + target.wb : ''}`);
+          }
+        } else {
+          selected = await selectAllPackRows(p);
+        }
+
+        if (!selected) {
+          log(`第 ${pageNo} 页未能勾选发货单，停止前置步骤 01`);
+          await shot(p, `print-pack-label-no-select-p${pageNo}`);
+          return { stop: true, counted: true };
+        }
+        await shot(p, `print-pack-label-selected-p${pageNo}`);
+
+        const btn = await findBatchPrintPackLabelButton(p);
+        if (!btn) {
+          log(`⚠️ 第 ${pageNo} 页未找到「批量打印商品打包标签」按钮`);
+          await shot(p, `print-pack-label-no-btn-p${pageNo}`);
+          return { stop: true, counted: true };
+        }
+
+        let confirmed = false;
+        if (btn.disabled) {
+          log(`第 ${pageNo} 页「批量打印商品打包标签」不可用，跳过本页`);
+        } else {
+          log(`第 ${pageNo} 页点击「批量打印商品打包标签」`);
+          await btn.el.scrollIntoViewIfNeeded().catch(() => {});
+          await btn.el.click({ timeout: 5000 });
+          const res = await confirmBatchPrintPackLabelFlow(p, pageNo, { onBeforeCommit: ctx.markCommitted });
+          if (res.confirmed) confirmed = true;
+          if (res.dry || CFG.minimal) return { stop: true, counted: true, confirmed };
+        }
+
+        if (CFG.minimal) return { stop: true, counted: true, confirmed };
+
+        const nextBtn = p.locator('li[data-testid="beast-core-pagination-next"]').first();
+        if (!(await nextBtn.isVisible().catch(() => false))) return { stop: true, counted: true, confirmed };
+        const nextDisabled = await nextBtn
+          .evaluate((el) => /disabled/i.test(el.className || '') || el.getAttribute('aria-disabled') === 'true')
+          .catch(() => true);
+        if (nextDisabled) return { stop: true, counted: true, confirmed };
+
+        log(`翻到发货单列表第 ${pageNo + 1} 页`);
+        await nextBtn.click({ timeout: 5000 });
+        await settle(p, 1000);
+        return { stop: false, counted: true, confirmed };
+      }, { ...recoveryBase, label: `批量打印打包标签第 ${pageNo} 页`, stage: `print-labels-p${pageNo}`, stepTimeoutMs: 180000 });
+    } catch (error) {
+      if (error instanceof PostCommitStallError) {
+        log(`⚠️ ${error.message}`);
+        break;
       }
-    } else {
-      selected = await selectAllPackRows(page);
+      throw error;
     }
-
-    if (!selected) {
-      log(`第 ${pageNo} 页未能勾选发货单，停止前置步骤 01`);
-      await shot(page, `print-pack-label-no-select-p${pageNo}`);
-      break;
-    }
-    await shot(page, `print-pack-label-selected-p${pageNo}`);
-
-    const btn = await findBatchPrintPackLabelButton(page);
-    if (!btn) {
-      log(`⚠️ 第 ${pageNo} 页未找到「批量打印商品打包标签」按钮`);
-      await shot(page, `print-pack-label-no-btn-p${pageNo}`);
-      break;
-    }
-
-    if (btn.disabled) {
-      log(`第 ${pageNo} 页「批量打印商品打包标签」不可用，跳过本页`);
-    } else {
-      log(`第 ${pageNo} 页点击「批量打印商品打包标签」`);
-      await btn.el.scrollIntoViewIfNeeded().catch(() => {});
-      await btn.el.click({ timeout: 5000 });
-      const res = await confirmBatchPrintPackLabelFlow(page, pageNo);
-      if (res.confirmed) confirmedPages++;
-      if (res.dry || CFG.minimal) break;
-    }
-
-    if (CFG.minimal) break;
-
-    const nextBtn = page.locator('li[data-testid="beast-core-pagination-next"]').first();
-    if (!(await nextBtn.isVisible().catch(() => false))) break;
-    const nextDisabled = await nextBtn
-      .evaluate((el) => /disabled/i.test(el.className || '') || el.getAttribute('aria-disabled') === 'true')
-      .catch(() => true);
-    if (nextDisabled) break;
-
-    log(`翻到发货单列表第 ${pageNo + 1} 页`);
-    await nextBtn.click({ timeout: 5000 });
-    await settle(page, 1000);
+    if (outcome.counted) processedPages++;
+    if (outcome.confirmed) confirmedPages++;
+    if (outcome.stop) break;
   }
 
   log(`✅ 前置步骤 01：批量打印商品打包标签 完成（检查 ${processedPages} 页，确认打印 ${confirmedPages} 页），准备进入装箱发货流程`);
@@ -1374,7 +1426,7 @@ async function launch() {
 }
 
 /** 处理一单：勾选 → 批量装箱发货 → 抽屉填表 → 提交 */
-async function processOne(page, target) {
+async function processOne(page, target, { onBeforeCommit } = {}) {
   const sel = await selectRow(page, target);
   const cnt = (await collectRows(page)).length;
   log(`  勾选结果：${sel ? '已勾' : '未勾'}`);
@@ -1428,7 +1480,7 @@ async function processOne(page, target) {
   // 物流公司：等平台自动带出，带不出来就手动选第一项
   await ensureCompany(page);
 
-  return submitDrawer(page, needPickup);
+  return submitDrawer(page, needPickup, { onBeforeCommit });
 }
 
 async function main() {
@@ -1436,17 +1488,19 @@ async function main() {
   const session = await launch();
 
   try {
-    const page = await session.ensureLoggedIn(CFG.url, { credentials });
-    page.on('dialog', (d) => d.accept().catch(() => {}));
-    page.setDefaultTimeout(20000);
+    let activePage = await session.ensureLoggedIn(CFG.url, { credentials });
+    const onDialog = (d) => d.accept().catch(() => {});
+    const setPage = (next) => { activePage = next; };
+    activePage.on('dialog', onDialog);
+    activePage.setDefaultTimeout(20000);
     if (CFG.probe) {
-      await probe(page);
+      await probe(activePage);
       return;
     }
     if (CFG.printPackLabels) {
-      await processBatchPrintPackLabels(page);
+      await processBatchPrintPackLabels(activePage, { session, setPage, onDialog });
     }
-    await runLoop(page);
+    await runLoop(activePage, { session, setPage, onDialog });
   } finally {
     // 默认收工关浏览器，脚本能正常退出；要看现场就加 --keep-open
     if (!CFG.keepOpen) {
@@ -1456,7 +1510,12 @@ async function main() {
   }
 }
 
-async function runLoop(page) {
+async function runLoop(page, { session = null, setPage, onDialog } = {}) {
+  let activePage = page;
+  const updatePage = (next) => {
+    activePage = next;
+    setPage?.(next);
+  };
   let success = 0;
   let consecutiveFail = 0;
   const handled = new Set();
@@ -1465,43 +1524,104 @@ async function runLoop(page) {
 
   for (let round = 1; round <= maxRounds; round++) {
     log(`\n========== 第 ${round} 轮 ==========`);
-    await ensureListPage(page);
-    await settle(page, 900);
+    let currentTargetFh = '';
+    let roundOutcome;
+    try {
+      roundOutcome = await runWithRecovery(async (ctx) => {
+        const p = ctx.page;
+        await ensureListPage(p);
+        await settle(p, 900);
 
-    const empty = await firstVisible(page.getByText(/暂无数据|暂无待|没有数据/));
-    const rows0 = await collectRows(page);
-    if (empty || !rows0.length) {
-      log('✅ 列表已无待装箱数据，全部处理完成');
-      break;
+        const empty = await firstVisible(p.getByText(/暂无数据|暂无待|没有数据/));
+        const rows0 = await collectRows(p);
+        if (empty || !rows0.length) {
+          log('✅ 列表已无待装箱数据，全部处理完成');
+          return { status: 'done' };
+        }
+        await shot(p, `round-${round}-list`);
+
+        await clearSelection(p);
+        const rows = await collectRows(p);
+        if (!rows.length) {
+          log('✅ 没有可处理的行，结束');
+          return { status: 'done' };
+        }
+        const target = rows[0];
+        currentTargetFh = target.fh;
+        log(`第一行：${target.fh}${target.wb ? ' / ' + target.wb : ''}`);
+
+        if (handled.has(target.fh)) {
+          return { status: 'duplicate', fh: target.fh };
+        }
+
+        const ok = await processOne(p, target, {
+          onBeforeCommit: () => {
+            handled.add(target.fh);
+            ctx.markCommitted();
+          },
+        });
+        handled.add(target.fh);
+        return { status: ok ? 'ok' : 'fail', fh: target.fh };
+      }, {
+        label: `装箱发货第 ${round} 轮`,
+        stage: `packing-r${round}`,
+        session,
+        getPage: () => activePage,
+        setPage: updatePage,
+        targetUrl: CFG.url,
+        shotDir: CFG.shotDir,
+        log,
+        stepTimeoutMs: 180000,
+        onDialog,
+      });
+    } catch (error) {
+      if (error instanceof PostCommitStallError) {
+        log(`⚠️ ${error.message}`);
+        log(`  ↻ 刷新发货单列表核对 ${currentTargetFh || '目标单号'} 是否已提交…`);
+        const recovered = await recoverPage({
+          session,
+          page: activePage,
+          targetUrl: CFG.url,
+          stage: `packing-r${round}-verify`,
+          shotDir: CFG.shotDir,
+          log,
+          attempt: 1,
+          onDialog,
+        });
+        updatePage(recovered);
+        await settle(activePage, 1000);
+        const rowsAfter = await collectRows(activePage);
+        const stillPresent = currentTargetFh && rowsAfter.some((row) => row.fh === currentTargetFh);
+        if (currentTargetFh && !stillPresent) {
+          success++;
+          consecutiveFail = 0;
+          log(`✓ 核对列表后确认 ${currentTargetFh} 已不在待装箱列表，视为第 ${round} 轮提交成功（累计 ${success} 单）`);
+          if (CFG.dry) break;
+          await settle(activePage, 1200);
+          continue;
+        }
+        log(`✗ 提交后卡住且 ${currentTargetFh || '目标单号'} 仍在待装箱列表，停止并保留现场以免重复发货`);
+        await shot(activePage, `round-${round}-post-commit-fail`);
+        break;
+      }
+      throw error;
     }
-    await shot(page, `round-${round}-list`);
 
-    await clearSelection(page);
-    const rows = await collectRows(page);
-    if (!rows.length) {
-      log('✅ 没有可处理的行，结束');
-      break;
-    }
-    const target = rows[0];
-    log(`第一行：${target.fh}${target.wb ? ' / ' + target.wb : ''}`);
-
-    if (handled.has(target.fh)) {
+    if (roundOutcome.status === 'done') break;
+    if (roundOutcome.status === 'duplicate') {
       consecutiveFail++;
       log(`⚠️ 这个单号刚才处理过（第 ${consecutiveFail} 次碰到），可能没提交成功，停止`);
-      await shot(page, 'same-order-again');
+      await shot(activePage, 'same-order-again');
       break;
     }
-    handled.add(target.fh);
-
-    const ok = await processOne(page, target);
-    if (ok) {
+    if (roundOutcome.status === 'ok') {
       success++;
       consecutiveFail = 0;
       log(CFG.dry ? '✓ 测试演练完成，未确认发货' : `✓ 第 ${round} 轮完成（累计 ${success} 单）`);
     } else {
       consecutiveFail++;
       log(`✗ 第 ${round} 轮失败（连续 ${consecutiveFail} 次）`);
-      await shot(page, `round-${round}-fail`);
+      await shot(activePage, `round-${round}-fail`);
       if (consecutiveFail >= 2) {
         log('✗ 连续 2 轮失败，停止，保留现场请人工检查');
         break;
@@ -1510,7 +1630,7 @@ async function runLoop(page) {
 
     // 演练只检查第一单；即使 CLI 未限制轮数，也不重新进入列表或处理下一单。
     if (CFG.dry) break;
-    await settle(page, 1200);
+    await settle(activePage, 1200);
   }
 
   log(CFG.dry ? `\n结束：演练完成 ${success} 单，未确认发货` : `\n结束：成功提交 ${success} 单`);

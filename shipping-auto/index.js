@@ -49,7 +49,8 @@ const { handleFailures } = require('./compliance');
 const { failureSnapshot } = require('../shared/failure-snapshot');
 const path = require('path');
 const { chromium } = require('playwright-core');
-const { openBrowser, openTaskBrowser, receiveCredentials, runtimeOptions } = require('../shared/browser-session');
+const { openBrowser, openTaskBrowser, receiveCredentials, reportTaskPhase, runtimeOptions } = require('../shared/browser-session');
+const { assertPageAlive, isPageClosedError, PostCommitStallError, recoverPage, runWithRecovery } = require('../shared/page-recovery');
 
 /* ------------------------------ 命令行参数 ------------------------------ */
 // 支持 --dry / --debug / --fill=53 / --max-rounds=3 / --slowmo=300 / --cdp=... / --probe
@@ -165,13 +166,23 @@ async function readToast(page) {
 /* ------------------------------- 登录/导航 ------------------------------- */
 
 async function ensureListPage(page) {
+  assertPageAlive(page, '打开发货台');
   log(`打开发货台：${CFG.url}`);
-  await page.goto(CFG.url, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch((e) => log('导航异常：', e.message));
+  await page.goto(CFG.url, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch((e) => {
+    if (isPageClosedError(e)) throw e;
+    log('导航异常：', e.message);
+  });
+  assertPageAlive(page, '打开发货台');
   await settle(page, 800);
 
   if (/login|passport|sign/i.test(page.url())) {
     log('⚠️ 未登录，请在打开的浏览器窗口里手动完成登录（最长等 5 分钟）…');
-    await page.waitForURL((u) => !/login|passport|sign/i.test(u.toString()), { timeout: 300000 });
+    reportTaskPhase('waiting-human', '等待手动登录');
+    try {
+      await page.waitForURL((u) => !/login|passport|sign/i.test(u.toString()), { timeout: 300000 });
+    } finally {
+      reportTaskPhase('running');
+    }
     log('登录完成，继续。');
     await page.goto(CFG.url, { waitUntil: 'domcontentloaded', timeout: 90000 });
     await settle(page, 800);
@@ -963,7 +974,7 @@ async function selectAllWarehouses(page) {
 }
 
 /** 点「确认创建」，含二次确认（二次确认是气泡 Popconfirm，要点气泡里的按钮） */
-async function confirmCreateFlow(page) {
+async function confirmCreateFlow(page, { onBeforeCommit } = {}) {
   // 第一次
   const b1 = await lastVisible(page.getByText('确认创建', { exact: true }));
   if (!b1) {
@@ -974,6 +985,7 @@ async function confirmCreateFlow(page) {
     log('  [演练] 将点击「确认创建」');
     return true;
   }
+  onBeforeCommit?.();
   await b1.click({ timeout: 15000 });
   await sleep(1200);
 
@@ -1001,7 +1013,7 @@ async function confirmCreateFlow(page) {
 }
 
 /** 创建整套动作，成功返回 true */
-async function createShippingOrder(page) {
+async function createShippingOrder(page, { onBeforeCommit } = {}) {
   const btn = await findCreateButton(page);
   if (!btn) {
     log('⚠️ 列表页没有「创建发货单」按钮');
@@ -1063,7 +1075,7 @@ async function createShippingOrder(page) {
     log(`✓ 仓库已全部选好（共 ${total} 个下拉）`);
   }
 
-  const ok = await confirmCreateFlow(page);
+  const ok = await confirmCreateFlow(page, { onBeforeCommit });
   if (!ok) {
     await shot(page, 'create-fail');
     return false;
@@ -1080,15 +1092,25 @@ async function createShippingOrder(page) {
 /* ------------------------------- 前置步骤：常规 / 海外备货 ------------------------------- */
 
 async function ensureRegularStockPage(page) {
+  assertPageAlive(page, '打开备货建议页');
   log(`打开备货建议页：${CFG.regularStockUrl}`);
   await page
     .goto(CFG.regularStockUrl, { waitUntil: 'domcontentloaded', timeout: 90000 })
-    .catch((e) => log('导航异常：', e.message));
+    .catch((e) => {
+      if (isPageClosedError(e)) throw e;
+      log('导航异常：', e.message);
+    });
+  assertPageAlive(page, '打开备货建议页');
   await settle(page, 1000);
 
   if (/login|passport|sign/i.test(page.url())) {
     log('⚠️ 未登录，请在打开的浏览器窗口里手动完成登录（最长等 5 分钟）…');
-    await page.waitForURL((u) => !/login|passport|sign/i.test(u.toString()), { timeout: 300000 });
+    reportTaskPhase('waiting-human', '等待手动登录');
+    try {
+      await page.waitForURL((u) => !/login|passport|sign/i.test(u.toString()), { timeout: 300000 });
+    } finally {
+      reportTaskPhase('running');
+    }
     log('登录完成，继续。');
     await page.goto(CFG.regularStockUrl, { waitUntil: 'domcontentloaded', timeout: 90000 });
     await settle(page, 1000);
@@ -1273,7 +1295,7 @@ async function findBatchJoinButton(page) {
   return { el: btn, disabled };
 }
 
-async function confirmBatchJoinModal(page, pageNo, shotPrefix = 'regular-stock') {
+async function confirmBatchJoinModal(page, pageNo, shotPrefix = 'regular-stock', { onBeforeCommit } = {}) {
   const modalLocator = page
     .locator('[data-testid="beast-core-modal"], [role="dialog"]')
     .filter({ hasText: /确认批量加入发货台/ });
@@ -1316,6 +1338,7 @@ async function confirmBatchJoinModal(page, pageNo, shotPrefix = 'regular-stock')
   }
 
   log('点击弹窗「确认」按钮');
+  onBeforeCommit?.();
   await confirmBtn.click({ timeout: 5000 });
   await modal.waitFor({ state: 'hidden', timeout: 15000 }).catch(() => {});
   await settle(page, 1200);
@@ -1325,95 +1348,138 @@ async function confirmBatchJoinModal(page, pageNo, shotPrefix = 'regular-stock')
   return { confirmed: true, dry: false };
 }
 
-async function processStockCategory(page, { stepLabel, tabRe, tabName, shotPrefix }) {
+async function processStockCategory(page, { stepLabel, tabRe, tabName, shotPrefix, session = null, setPage, onDialog }) {
+  let activePage = page;
+  const updatePage = (next) => {
+    activePage = next;
+    setPage?.(next);
+  };
+  const recoveryBase = {
+    session,
+    getPage: () => activePage,
+    setPage: updatePage,
+    targetUrl: CFG.regularStockUrl,
+    shotDir: CFG.shotDir,
+    log,
+    onDialog,
+  };
   log(`\n========== ${stepLabel} ==========`);
-  await ensureRegularStockPage(page);
-  await ensureTabActive(page, tabRe, tabName);
-  const pendingText = await ensureTabActive(page, /^\s*待发货/, '待发货');
+  const pendingText = await runWithRecovery(async (ctx) => {
+    await ensureRegularStockPage(ctx.page);
+    await ensureTabActive(ctx.page, tabRe, tabName);
+    const text = await ensureTabActive(ctx.page, /^\s*待发货/, '待发货');
+    if (!/待发货\s*0\b/.test(text)) {
+      await setRegularStockPageSize(ctx.page, 100);
+    }
+    return text;
+  }, { ...recoveryBase, label: `${stepLabel}·页面准备`, stage: `${shotPrefix}-init`, stepTimeoutMs: 120000 });
   if (/待发货\s*0\b/.test(pendingText)) {
     log(`${tabName}「待发货」为 0，跳过${stepLabel}`);
     return { processedPages: 0, confirmedPages: 0 };
   }
-
-  await setRegularStockPageSize(page, 100);
 
   let processedPages = 0;
   let confirmedPages = 0;
   const maxPages = CFG.minimal ? 1 : 20;
 
   for (let pageNo = 1; pageNo <= maxPages; pageNo++) {
-    const empty = await firstVisible(page.getByText(/暂无数据|暂无待|没有数据/));
-    if (empty) {
-      log(`第 ${pageNo} 页无数据，结束${tabName}处理`);
-      break;
+    let outcome;
+    try {
+      outcome = await runWithRecovery(async (ctx) => {
+        const p = ctx.page;
+        assertPageAlive(p, `${stepLabel} 第 ${pageNo} 页`);
+        if (ctx.attempt > 0) {
+          await ensureRegularStockPage(p);
+          await ensureTabActive(p, tabRe, tabName);
+          await ensureTabActive(p, /^\s*待发货/, '待发货');
+          await setRegularStockPageSize(p, 100);
+        }
+        const empty = await firstVisible(p.getByText(/暂无数据|暂无待|没有数据/));
+        if (empty) {
+          log(`第 ${pageNo} 页无数据，结束${tabName}处理`);
+          return { stop: true };
+        }
+
+        const selected = CFG.minimal
+          ? await selectOneRegularStockRow(p)
+          : await selectAllRegularStockRows(p);
+        if (!selected) {
+          log(
+            CFG.minimal
+              ? `第 ${pageNo} 页未找到可加入发货台的数据，跳过${stepLabel}`
+              : `第 ${pageNo} 页未找到或未能勾选全选复选框，停止${stepLabel}`
+          );
+          await shot(p, `${shotPrefix}-no-select-p${pageNo}`);
+          return { stop: true, counted: true };
+        }
+        await shot(p, `${shotPrefix}-selected-p${pageNo}`);
+
+        const btn = await findBatchJoinButton(p);
+        if (!btn) {
+          log(`⚠️ 第 ${pageNo} 页未找到「批量加入发货台」按钮`);
+          await shot(p, `${shotPrefix}-no-btn-p${pageNo}`);
+          return { stop: true, counted: true };
+        }
+
+        let confirmed = false;
+        if (btn.disabled) {
+          log(`第 ${pageNo} 页「批量加入发货台」不可用（可能已全部加入或无可发货项），跳过本页`);
+        } else {
+          log(`第 ${pageNo} 页点击「批量加入发货台」`);
+          await btn.el.scrollIntoViewIfNeeded().catch(() => {});
+          await btn.el.click({ timeout: 5000 });
+          const res = await confirmBatchJoinModal(p, pageNo, shotPrefix, { onBeforeCommit: ctx.markCommitted });
+          if (res.confirmed) confirmed = true;
+          if (res.dry || CFG.minimal) return { stop: true, counted: true, confirmed };
+        }
+
+        if (CFG.minimal) return { stop: true, counted: true, confirmed };
+
+        const nextBtn = p.locator('li[data-testid="beast-core-pagination-next"]').first();
+        if (!(await nextBtn.isVisible().catch(() => false))) return { stop: true, counted: true, confirmed };
+        const nextDisabled = await nextBtn
+          .evaluate((el) => /disabled/i.test(el.className || '') || el.getAttribute('aria-disabled') === 'true')
+          .catch(() => true);
+        if (nextDisabled) return { stop: true, counted: true, confirmed };
+
+        log(`翻到${tabName}第 ${pageNo + 1} 页`);
+        await nextBtn.click({ timeout: 5000 });
+        await settle(p, 1000);
+        return { stop: false, counted: true, confirmed };
+      }, { ...recoveryBase, label: `${stepLabel} 第 ${pageNo} 页`, stage: `${shotPrefix}-p${pageNo}`, stepTimeoutMs: 180000 });
+    } catch (error) {
+      if (error instanceof PostCommitStallError) {
+        log(`⚠️ ${error.message}`);
+        break;
+      }
+      throw error;
     }
-
-    processedPages++;
-    const selected = CFG.minimal
-      ? await selectOneRegularStockRow(page)
-      : await selectAllRegularStockRows(page);
-    if (!selected) {
-      log(
-        CFG.minimal
-          ? `第 ${pageNo} 页未找到可加入发货台的数据，跳过${stepLabel}`
-          : `第 ${pageNo} 页未找到或未能勾选全选复选框，停止${stepLabel}`
-      );
-      await shot(page, `${shotPrefix}-no-select-p${pageNo}`);
-      break;
-    }
-    await shot(page, `${shotPrefix}-selected-p${pageNo}`);
-
-    const btn = await findBatchJoinButton(page);
-    if (!btn) {
-      log(`⚠️ 第 ${pageNo} 页未找到「批量加入发货台」按钮`);
-      await shot(page, `${shotPrefix}-no-btn-p${pageNo}`);
-      break;
-    }
-
-    if (btn.disabled) {
-      log(`第 ${pageNo} 页「批量加入发货台」不可用（可能已全部加入或无可发货项），跳过本页`);
-    } else {
-      log(`第 ${pageNo} 页点击「批量加入发货台」`);
-      await btn.el.scrollIntoViewIfNeeded().catch(() => {});
-      await btn.el.click({ timeout: 5000 });
-      const res = await confirmBatchJoinModal(page, pageNo, shotPrefix);
-      if (res.confirmed) confirmedPages++;
-      if (res.dry || CFG.minimal) break;
-    }
-
-    if (CFG.minimal) break;
-
-    const nextBtn = page.locator('li[data-testid="beast-core-pagination-next"]').first();
-    if (!(await nextBtn.isVisible().catch(() => false))) break;
-    const nextDisabled = await nextBtn
-      .evaluate((el) => /disabled/i.test(el.className || '') || el.getAttribute('aria-disabled') === 'true')
-      .catch(() => true);
-    if (nextDisabled) break;
-
-    log(`翻到${tabName}第 ${pageNo + 1} 页`);
-    await nextBtn.click({ timeout: 5000 });
-    await settle(page, 1000);
+    if (outcome.counted) processedPages++;
+    if (outcome.confirmed) confirmedPages++;
+    if (outcome.stop) break;
   }
 
   log(`✅ ${stepLabel} 完成（检查 ${processedPages} 页，确认加入 ${confirmedPages} 页）`);
   return { processedPages, confirmedPages };
 }
 
-async function processRegularStock(page) {
+async function processRegularStock(page, ctx = {}) {
   return processStockCategory(page, {
     stepLabel: '前置步骤 01：处理常规备货',
     tabRe: /常规备货/,
     tabName: '常规备货',
     shotPrefix: 'regular-stock',
+    ...ctx,
   });
 }
 
-async function processOverseasStock(page) {
+async function processOverseasStock(page, ctx = {}) {
   return processStockCategory(page, {
     stepLabel: '前置步骤 02：处理海外备货',
     tabRe: /海外备货/,
     tabName: '海外备货',
     shotPrefix: 'overseas-stock',
+    ...ctx,
   });
 }
 
@@ -1488,7 +1554,7 @@ async function main() {
 
   try {
     const page = await session.ensureLoggedIn(initialUrl, { credentials });
-    await run(page);
+    await run(page, session);
   } finally {
     if (closeBrowser) {
       await session.close();
@@ -1497,12 +1563,15 @@ async function main() {
   }
 }
 
-async function run(page) {
-  page.on('dialog', (d) => d.accept().catch(() => {}));
-  page.setDefaultTimeout(20000);
+async function run(page, session = null) {
+  let activePage = page;
+  const onDialog = (d) => d.accept().catch(() => {});
+  const setPage = (next) => { activePage = next; };
+  activePage.on('dialog', onDialog);
+  activePage.setDefaultTimeout(20000);
 
   if (CFG.probe) {
-    await probe(page);
+    await probe(activePage);
     return;
   }
 
@@ -1511,47 +1580,83 @@ async function run(page) {
   }
 
   if (CFG.regularStock) {
-    await processRegularStock(page);
+    await processRegularStock(activePage, { session, setPage, onDialog });
   }
   if (CFG.overseasStock) {
-    await processOverseasStock(page);
+    await processOverseasStock(activePage, { session, setPage, onDialog });
   }
 
   let rounds = 0;
   const maxRounds = CFG.minimal ? 1 : CFG.maxRounds;
   for (let r = 1; r <= maxRounds; r++) {
     log(`\n========== 第 ${r} 轮 ==========`);
-    await ensureListPage(page);
-    await settle(page, 800);
+    let result;
+    try {
+      result = await runWithRecovery(async (ctx) => {
+        const p = ctx.page;
+        await ensureListPage(p);
+        await settle(p, 800);
 
-    if (!(await listHasData(page))) {
-      log('✅ 列表已无数据，全部处理完成');
-      break;
-    }
-    await shot(page, `round-${r}-list`);
+        if (!(await listHasData(p))) {
+          log('✅ 列表已无数据，全部处理完成');
+          return 'done';
+        }
+        await shot(p, `round-${r}-list`);
 
-    const modified = await modifyAllRows(page);
-    await shot(page, `round-${r}-after-edit`);
+        const modified = await modifyAllRows(p);
+        await shot(p, `round-${r}-after-edit`);
 
-    if (modified === 0) {
-      const btn = await findCreateButton(page);
-      if (!btn || btn.disabled) {
-        log('⚠️ 本轮没有改到任何行，且「创建发货单」不可用，停止。请人工看一下页面。');
-        await shot(page, 'stuck');
-        break;
+        if (modified === 0) {
+          const btn = await findCreateButton(p);
+          if (!btn || btn.disabled) {
+            log('⚠️ 本轮没有改到任何行，且「创建发货单」不可用，停止。请人工看一下页面。');
+            await shot(p, 'stuck');
+            return 'abort';
+          }
+          log('本轮没有新行可改（可能已全部改好），直接创建');
+        }
+
+        const ok = await createShippingOrder(p, { onBeforeCommit: ctx.markCommitted });
+        if (!ok) {
+          log('✗ 创建发货单失败，停止并保留现场');
+          await shot(p, 'create-abort');
+          return 'abort';
+        }
+        return 'created';
+      }, {
+        label: `创建发货单第 ${r} 轮`,
+        stage: `shipping-r${r}`,
+        session,
+        getPage: () => activePage,
+        setPage,
+        targetUrl: CFG.url,
+        shotDir: CFG.shotDir,
+        log,
+        stepTimeoutMs: 240000,
+        onDialog,
+      });
+    } catch (error) {
+      if (error instanceof PostCommitStallError) {
+        log(`⚠️ ${error.message}`);
+        log('  ↻ 尝试刷新发货台以核对剩余待处理数据…');
+        activePage = await recoverPage({
+          session,
+          page: activePage,
+          targetUrl: CFG.url,
+          stage: `shipping-r${r}-verify`,
+          shotDir: CFG.shotDir,
+          log,
+          attempt: 1,
+          onDialog,
+        });
+        continue;
       }
-      log('本轮没有新行可改（可能已全部改好），直接创建');
+      throw error;
     }
-
-    const ok = await createShippingOrder(page);
-    if (!ok) {
-      log('✗ 创建发货单失败，停止并保留现场');
-      await shot(page, 'create-abort');
-      break;
-    }
+    if (result === 'done' || result === 'abort') break;
     rounds++;
     log(`第 ${r} 轮创建完成`);
-    await settle(page, 1200);
+    await settle(activePage, 1200);
   }
 
   log(`\n结束：成功创建 ${rounds} 轮`);

@@ -10,9 +10,9 @@ const { once } = require('node:events');
 const http = require('node:http');
 const { createApp, taskCommand } = require('./server');
 
-async function fixture(t, spawnProcess) {
+async function fixture(t, spawnProcess, appOptions = {}) {
   const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-console-test-'));
-  const app = createApp({ spawnProcess, runDir, profileRoot: runDir });
+  const app = createApp({ spawnProcess, runDir, profileRoot: runDir, ...appOptions });
   app.server.listen(0, '127.0.0.1');
   await once(app.server, 'listening');
   t.after(async () => { await app.shutdown(); fs.rmSync(runDir, { recursive: true, force: true }); });
@@ -450,4 +450,55 @@ test('浏览器检测 API 限制为本机数字端口，失败后仍可使用原
   await new Promise((resolve) => server.close(resolve));
   assert.equal((await (await fetch(`${f.base}/api/browser-check?port=${port}`)).json()).available, false);
   assert.equal((await f.request({ task: 'shipping', mode: 'probe' })).status, 202);
+});
+
+test('静默看门狗会终止长时间无输出的自动任务，并在人工等待阶段暂停', async (t) => {
+  const f = await fixture(t, () => spawn(process.execPath, ['-e', `
+    process.send({ type: 'task-phase', phase: 'waiting-human', reason: '等待手动登录' });
+    setTimeout(() => {
+      console.log('HUMAN_DONE');
+      process.send({ type: 'task-phase', phase: 'running' });
+    }, 350);
+    setInterval(() => {}, 1000);
+  `], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }), { stallTimeoutMs: 200, forceKillTimeoutMs: 300 });
+
+  assert.equal((await f.request({ task: 'shipping', mode: 'auto' })).status, 202);
+  const state = await waitUntil(async () => {
+    const s = await (await fetch(`${f.base}/api/state`)).json();
+    return s.run?.status === 'failed' && s;
+  });
+  const logText = state.run.logs.map((entry) => entry.text).join('');
+  assert.match(logText, /HUMAN_DONE/);
+  assert.match(logText, /无日志输出，疑似卡死/);
+  assert.equal(state.run.stalled, true);
+});
+
+test('进程忽略 SIGTERM 时超时补发 SIGKILL 强制结束并释放锁', async (t) => {
+  const f = await fixture(t, () => spawn(process.execPath, ['-e', `
+    process.on('SIGTERM', () => { console.log('IGNORED_SIGTERM'); });
+    console.log('READY');
+    setInterval(() => {}, 1000);
+  `], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] }), { stallTimeoutMs: 5000, forceKillTimeoutMs: 200 });
+
+  const runRes = await f.request({ task: 'shipping', mode: 'auto' });
+  assert.equal(runRes.status, 202);
+  const { id } = await runRes.json();
+  await waitUntil(async () => {
+    const s = await (await fetch(`${f.base}/api/state`)).json();
+    return s.run?.logs?.some((entry) => entry.text.includes('READY'));
+  });
+
+  const stopRes = await fetch(`${f.base}/api/stop`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id }),
+  });
+  assert.equal(stopRes.status, 202);
+  const state = await waitUntil(async () => {
+    const s = await (await fetch(`${f.base}/api/state`)).json();
+    return s.run?.status === 'stopped' && s;
+  });
+  const logText = state.run.logs.map((entry) => entry.text).join('');
+  assert.match(logText, /IGNORED_SIGTERM/);
+  assert.match(logText, /SIGKILL/);
 });
