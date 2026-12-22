@@ -62,12 +62,14 @@ test('Web 页面展示步骤、保存设置、同步实际浏览器方式，保�
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto(`http://127.0.0.1:${app.server.address().port}`);
   await page.waitForFunction(() => document.querySelector('#connection-text').textContent === '服务已连接');
+  await page.locator('#settings-toggle').click();
   assert.equal(await page.locator('#browser-mode').inputValue(), 'auto');
   await page.locator('.browser-guide summary').click();
   assert.match(await page.locator('.browser-guide').textContent(), /失败时|连接失败/);
   await page.locator('#browser-port').fill('9333');
   assert.match(await page.locator('#browser-command-mac').textContent(), /--remote-debugging-port=9333/);
   await page.reload();
+  await page.waitForFunction(() => document.querySelector('#connection-text').textContent === '服务已连接');
   assert.equal(await page.locator('#browser-port').inputValue(), '9333');
   await page.locator('[data-task="shipping"] [data-mode="probe"]').click();
   await page.waitForFunction(() => document.querySelector('#browser-run').textContent.includes('使用用户浏览器'));
@@ -76,9 +78,11 @@ test('Web 页面展示步骤、保存设置、同步实际浏览器方式，保�
   assert.equal(await page.locator('#browser-mode').isDisabled(), true);
   await page.locator('#stop').click();
   await page.waitForFunction(() => !document.querySelector('#browser-mode').disabled);
+  await page.locator('#settings-toggle').click();
   await page.locator('#browser-mode').selectOption('profile');
   assert.equal(await page.locator('#browser-port').isDisabled(), true);
   assert.equal(await page.locator('#login-username').getAttribute('required'), '');
+  await page.locator('#settings-close').click();
   await page.setViewportSize({ width: 390, height: 844 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   assert.deepEqual(errors, []);
