@@ -46,6 +46,69 @@ async function waitUntil(fn) {
   throw new Error('等待状态超时');
 }
 
+test('导出本地日期内的快照 ZIP，保留独立 DOM，覆盖最近列表之外的文件', async (t) => {
+  const snapshotRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'auto-shots-test-'));
+  t.after(() => fs.rmSync(snapshotRoot, { recursive: true, force: true }));
+  const { base } = await fixture(t, undefined, { snapshotRoot });
+  const endpoint = base + '/api/shots/export';
+  assert.equal((await fetch(endpoint, { method: 'HEAD' })).status, 204);
+
+  const now = new Date();
+  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const date = new Intl.DateTimeFormat('sv-SE').format(now);
+  const yesterday = new Date(midnight.getTime() - 1000);
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  const files = new Map();
+  const write = (task, name, contents, modified) => {
+    const directory = path.join(snapshotRoot, `${task}-auto`, 'shots');
+    fs.mkdirSync(directory, { recursive: true });
+    const filename = path.join(directory, name);
+    fs.writeFileSync(filename, contents);
+    fs.utimesSync(filename, modified, modified);
+  };
+  const keep = (task, name, contents, modified = now) => {
+    write(task, name, contents, modified);
+    files.set(`${task}/${name}`, contents);
+  };
+  for (let index = 0; index < 61; index++) keep('shipping', `stock-${index}.png`, `shot ${index}`);
+  keep('shipping', 'manual-entry.png', 'capture', midnight);
+  keep('shipping', 'manual-entry.json', '{"frames":[]}');
+  keep('packing', 'manual-entry.json', '{"frames":[{}]}');
+  write('shipping', 'yesterday.png', 'yesterday', yesterday);
+  write('shipping', 'manual-yesterday.json', '{}', yesterday);
+  write('packing', 'tomorrow.png', 'tomorrow', tomorrow);
+  write('shipping', 'probe.html', '<html/>', now);
+  write('shipping', 'settings.json', '{}', now);
+
+  const preview = await fetch(endpoint, { method: 'HEAD' });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.headers.get('content-disposition'), `attachment; filename="snapshots-${date}.zip"`);
+  const result = await fetch(endpoint);
+  assert.equal(result.status, 200);
+  assert.equal(result.headers.get('content-type'), 'application/zip');
+  const archive = Buffer.from(await result.arrayBuffer());
+  assert.equal(Number(preview.headers.get('content-length')), archive.length);
+  const end = archive.length - 22;
+  assert.equal(archive.readUInt32LE(end), 0x06054b50);
+  const entryCount = archive.readUInt16LE(end + 10);
+  assert.equal(entryCount, files.size);
+  let offset = archive.readUInt32LE(end + 16);
+  for (let index = 0; index < entryCount; index++) {
+    assert.equal(archive.readUInt32LE(offset), 0x02014b50);
+    const size = archive.readUInt32LE(offset + 24);
+    const nameLength = archive.readUInt16LE(offset + 28);
+    const filename = archive.toString('utf8', offset + 46, offset + 46 + nameLength);
+    const start = archive.readUInt32LE(offset + 42);
+    assert.equal(archive.readUInt32LE(start), 0x04034b50);
+    const data = start + 30 + nameLength;
+    assert.equal(archive.toString('utf8', data, data + size), files.get(filename));
+    files.delete(filename);
+    offset += 46 + nameLength;
+  }
+  assert.equal(offset, end);
+  assert.equal(files.size, 0);
+});
+
 test('各模式映射为固定 Node 脚本，参数不通过 shell', () => {
   for (const task of ['shipping', 'packing']) {
     for (const mode of ['probe', 'dry', 'minimal', 'auto']) {
@@ -72,6 +135,16 @@ test('各模式映射为固定 Node 脚本，参数不通过 shell', () => {
   assert.ok(!taskCommand({ task: 'shipping', mode: 'auto', options: { overseasStock: false } }).args.includes('--overseas-stock'));
   assert.ok(!taskCommand({ task: 'shipping', mode: 'auto' }).args.includes('--overseas-stock'));
   assert.ok(!taskCommand({ task: 'shipping', mode: 'manual', options: { overseasStock: true } }).args.includes('--overseas-stock'));
+  for (const task of ['shipping', 'all']) {
+    for (const mode of ['dry', 'minimal', 'auto']) {
+      assert.ok(taskCommand({ task, mode, options: { switchShops: true } }).args.includes('--switch-shops'));
+    }
+  }
+  for (const mode of ['probe', 'manual']) {
+    assert.ok(!taskCommand({ task: 'shipping', mode, options: { switchShops: true } }).args.includes('--switch-shops'));
+  }
+  assert.ok(!taskCommand({ task: 'shipping', mode: 'auto', options: { switchShops: false } }).args.includes('--switch-shops'));
+  assert.throws(() => taskCommand({ task: 'shipping', mode: 'auto', options: { switchShops: 'yes' } }), /switchShops/);
   const bothArgs = taskCommand({ task: 'shipping', mode: 'auto', options: { regularStock: true, overseasStock: true } }).args;
   assert.ok(bothArgs.includes('--regular-stock') && bothArgs.includes('--overseas-stock'));
   assert.ok(taskCommand({ task: 'packing', mode: 'auto', options: { printPackLabels: true } }).args.includes('--print-pack-labels'));

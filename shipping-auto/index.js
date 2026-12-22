@@ -28,6 +28,7 @@
  *   --slowmo=300     每步延迟（毫秒），默认 120，页面卡就调大
  *   --regular-stock  先执行前置步骤 01：到常规备货页全选并批量加入发货台，再走发货台流程
  *   --overseas-stock 先执行前置步骤 02：到海外备货页全选并批量加入发货台，再走发货台流程
+ *   --switch-shops   对各店铺依次执行已启用的备货前置步骤，完成后切回原店铺
  *   --minimal        最小执行路线：常规/海外备货各仅选 1 条加入发货台，发货台仅改 1 条创建 1 轮
  *   --browser=auto --browser-port=9222  优先连接本机用户 Chrome，失败回退原方式
  *   --cdp=http://127.0.0.1:9222   连接已开远程调试的 Chrome，复用现有登录态
@@ -74,6 +75,7 @@ const CFG = {
   cdp: flagVal('cdp') || process.env.CDP || '',
   regularStock: hasFlag('regular-stock') || process.env.REGULAR_STOCK === '1',
   overseasStock: hasFlag('overseas-stock') || process.env.OVERSEAS_STOCK === '1',
+  switchShops: hasFlag('switch-shops'),
   minimal: hasFlag('minimal') || process.env.MINIMAL === '1',
   dry: hasFlag('dry') || process.env.DRY === '1',
   debug: hasFlag('debug') || process.env.DEBUG === '1',
@@ -1091,7 +1093,113 @@ async function createShippingOrder(page, { onBeforeCommit } = {}) {
 
 /* ------------------------------- 前置步骤：常规 / 海外备货 ------------------------------- */
 
-async function ensureRegularStockPage(page) {
+function stockAuthorizationModal(page) {
+  return page.locator('[data-testid="beast-core-modal"]:visible')
+    .filter({ hasText: /即将前往\s*Seller Central\s*[(（]全球[)）]/ })
+    .filter({ has: page.getByRole('button', { name: '确认授权并前往', exact: true }) });
+}
+
+function isStockPage(url) {
+  const target = new URL(CFG.regularStockUrl);
+  return url.origin === target.origin && url.pathname === target.pathname;
+}
+
+async function confirmStockNavigation(page, expectedShop) {
+  const modal = stockAuthorizationModal(page);
+  if (!(await modal.isVisible())) return;
+  if (expectedShop) {
+    const shop = await modal.locator('[class*="index-module__mallName___"]').innerText({ timeout: 5000 });
+    if (shop.trim() !== expectedShop) throw new Error(`备货授权弹窗里的店铺不是「${expectedShop}」，已停止`);
+  }
+
+  const checkbox = modal.getByTestId('beast-core-checkbox').filter({ hasText: /账号ID和店铺名称/ });
+  if (await checkbox.count() && await checkbox.getAttribute('data-checked', { timeout: 5000 }) !== 'true') {
+    await checkbox.getByTestId('beast-core-checkbox-checkIcon').click({ timeout: 5000 });
+    await checkbox.and(page.locator('[data-checked="true"]')).waitFor({ state: 'visible', timeout: 5000 });
+  }
+
+  log('备货单入口出现 Seller Central 授权提示，点击「确认授权并前往」');
+  const navigationTimeout = 30000;
+  const sameTabReady = isStockPage(new URL(page.url()))
+    ? modal.waitFor({ state: 'hidden', timeout: navigationTimeout })
+    : page.waitForURL(isStockPage, { waitUntil: 'domcontentloaded', timeout: navigationTimeout });
+  await Promise.all([
+    Promise.any([
+      sameTabReady,
+      page.waitForEvent('popup', { timeout: navigationTimeout }).then((popup) =>
+        popup.waitForURL(isStockPage, { waitUntil: 'domcontentloaded', timeout: navigationTimeout })),
+    ]).catch((error) => {
+      throw new Error('确认授权后，未能进入 Seller Central 备货单', { cause: error });
+    }),
+    modal.getByRole('button', { name: '确认授权并前往', exact: true }).click({ timeout: 5000 }),
+  ]);
+
+  if (!isStockPage(new URL(page.url())) || await modal.isVisible()) {
+    await page.goto(CFG.regularStockUrl, { waitUntil: 'domcontentloaded', timeout: 90000 });
+  }
+  await settle(page, 1000);
+  if (await modal.isVisible()) throw new Error('确认后仍显示 Seller Central 授权弹窗，无法继续处理备货单');
+}
+
+function shopHeader(page) {
+  return page.locator('[class*="account-info_accountInfo__"]:visible');
+}
+
+function shopHeaderName(page) {
+  return shopHeader(page).locator('[class*="account-info_mallInfo__"] [data-testid="beast-core-ellipsis"]').first();
+}
+
+async function waitForShop(page, expectedShop) {
+  await shopHeaderName(page).getByText(expectedShop, { exact: true }).waitFor({ state: 'visible', timeout: 15000 })
+    .catch((error) => { throw new Error(`页面未确认当前店铺为「${expectedShop}」，已停止`, { cause: error }); });
+}
+
+async function openShopMenu(page) {
+  const menu = page.locator('[class*="account-info_accountInfoSection__"]:visible');
+  if (!(await menu.isVisible())) {
+    const header = shopHeader(page);
+    await header.hover({ timeout: 10000 });
+    const opened = await menu.waitFor({ state: 'visible', timeout: 1500 }).then(() => true, () => false);
+    if (!opened) await header.click({ timeout: 5000 });
+  }
+  await menu.waitFor({ state: 'visible', timeout: 8000 });
+  return menu.locator('[class*="account-info_renderMallList__"] [class*="account-info_mallSection__"]');
+}
+
+async function switchToShop(page, name) {
+  await ensureListPage(page);
+  const rows = await openShopMenu(page);
+  const row = rows.filter({ has: page.getByText(name, { exact: true }) });
+  if (!(await row.getByText('当前登录', { exact: true }).isVisible())) {
+    log(`切换店铺 → ${name}`);
+    await row.getByText(name, { exact: true }).click({ timeout: 5000 });
+  }
+  await waitForShop(page, name);
+}
+
+async function openStockFromShippingDesk(page, expectedShop) {
+  await ensureListPage(page);
+  await waitForShop(page, expectedShop);
+  const link = page.locator('a[data-report-click-text="我的备货单"]');
+  await Promise.all([
+    Promise.any([
+      page.waitForURL(isStockPage, { waitUntil: 'domcontentloaded', timeout: 15000 }),
+      stockAuthorizationModal(page).waitFor({ state: 'visible', timeout: 15000 }),
+      page.waitForEvent('popup', { timeout: 15000 }).then((popup) =>
+        popup.waitForURL(isStockPage, { waitUntil: 'domcontentloaded', timeout: 15000 })),
+    ]).catch((error) => { throw new Error('从发货台打开「我的备货单」失败', { cause: error }); }),
+    link.click({ timeout: 5000 }),
+  ]);
+  await settle(page, 800);
+  await confirmStockNavigation(page, expectedShop);
+  if (!isStockPage(new URL(page.url()))) {
+    await page.goto(CFG.regularStockUrl, { waitUntil: 'domcontentloaded', timeout: 90000 });
+    await settle(page, 800);
+    await confirmStockNavigation(page, expectedShop);
+  }
+}
+
+async function ensureRegularStockPage(page, expectedShop) {
   assertPageAlive(page, '打开备货建议页');
   log(`打开备货建议页：${CFG.regularStockUrl}`);
   await page
@@ -1114,6 +1222,16 @@ async function ensureRegularStockPage(page) {
     log('登录完成，继续。');
     await page.goto(CFG.regularStockUrl, { waitUntil: 'domcontentloaded', timeout: 90000 });
     await settle(page, 1000);
+  }
+
+  if (!CFG.probe) await confirmStockNavigation(page, expectedShop);
+  if (expectedShop) {
+    const currentShop = await shopHeaderName(page).innerText({ timeout: 5000 }).catch(() => '');
+    if (!isStockPage(new URL(page.url())) || currentShop.trim() !== expectedShop) {
+      await openStockFromShippingDesk(page, expectedShop);
+    }
+    if (!isStockPage(new URL(page.url()))) throw new Error('未到达备货单页面，已停止');
+    await waitForShop(page, expectedShop);
   }
 
   // 等常规备货、海外备货或待发货标签渲染出来
@@ -1348,7 +1466,7 @@ async function confirmBatchJoinModal(page, pageNo, shotPrefix = 'regular-stock',
   return { confirmed: true, dry: false };
 }
 
-async function processStockCategory(page, { stepLabel, tabRe, tabName, shotPrefix, session = null, setPage, onDialog }) {
+async function processStockCategory(page, { stepLabel, tabRe, tabName, shotPrefix, session = null, setPage, onDialog, expectedShop }) {
   let activePage = page;
   const updatePage = (next) => {
     activePage = next;
@@ -1365,7 +1483,7 @@ async function processStockCategory(page, { stepLabel, tabRe, tabName, shotPrefi
   };
   log(`\n========== ${stepLabel} ==========`);
   const pendingText = await runWithRecovery(async (ctx) => {
-    await ensureRegularStockPage(ctx.page);
+    await ensureRegularStockPage(ctx.page, expectedShop);
     await ensureTabActive(ctx.page, tabRe, tabName);
     const text = await ensureTabActive(ctx.page, /^\s*待发货/, '待发货');
     if (!/待发货\s*0\b/.test(text)) {
@@ -1389,7 +1507,7 @@ async function processStockCategory(page, { stepLabel, tabRe, tabName, shotPrefi
         const p = ctx.page;
         assertPageAlive(p, `${stepLabel} 第 ${pageNo} 页`);
         if (ctx.attempt > 0) {
-          await ensureRegularStockPage(p);
+          await ensureRegularStockPage(p, expectedShop);
           await ensureTabActive(p, tabRe, tabName);
           await ensureTabActive(p, /^\s*待发货/, '待发货');
           await setRegularStockPageSize(p, 100);
@@ -1546,11 +1664,39 @@ async function probe(page) {
 
 /* ------------------------------- 主流程 ------------------------------- */
 
+async function runStockPreparation(getPage, context) {
+  if (!CFG.regularStock && !CFG.overseasStock) return;
+  const processShop = async (expectedShop) => {
+    const options = { ...context, expectedShop };
+    if (CFG.regularStock) await processRegularStock(getPage(), options);
+    if (CFG.overseasStock) await processOverseasStock(getPage(), options);
+  };
+  if (!CFG.switchShops) return processShop();
+
+  const page = getPage();
+  await ensureListPage(page);
+  const rows = await openShopMenu(page);
+  const names = (await rows.locator('[class*="account-info_mallName__"]').allInnerTexts()).map((name) => name.trim());
+  const original = (await shopHeaderName(page).innerText({ timeout: 5000 })).trim();
+  if (!original || names.some((name) => !name) || new Set(names).size !== names.length || (names.length && !names.includes(original))) {
+    throw new Error('无法识别唯一的店铺名称或当前店铺，已停止');
+  }
+
+  const otherShops = names.filter((name) => name !== original);
+  log(`备货单将依次处理 ${otherShops.length + 1} 家店铺`);
+  for (const name of [original, ...otherShops]) {
+    if (name !== original) await switchToShop(getPage(), name);
+    log(`开始处理店铺「${name}」的备货单`);
+    await processShop(name);
+  }
+  if (otherShops.length) await switchToShop(getPage(), original);
+}
+
 async function main() {
   const closeBrowser = hasFlag('close-browser');
   const credentials = await receiveCredentials();
   const session = await (closeBrowser ? openTaskBrowser : openBrowser)({ chromium, profileDir: CFG.profileDir, slowMo: CFG.slowMo, cdp: CFG.cdp, ...runtimeOptions(), log });
-  const initialUrl = CFG.regularStock || CFG.overseasStock ? CFG.regularStockUrl : CFG.url;
+  const initialUrl = (CFG.regularStock || CFG.overseasStock) && (!CFG.switchShops || CFG.probe) ? CFG.regularStockUrl : CFG.url;
 
   try {
     const page = await session.ensureLoggedIn(initialUrl, { credentials });
@@ -1579,12 +1725,7 @@ async function run(page, session = null) {
     log('=== 最小执行模式：每个步骤仅选 1 条数据跑通流程 ===');
   }
 
-  if (CFG.regularStock) {
-    await processRegularStock(activePage, { session, setPage, onDialog });
-  }
-  if (CFG.overseasStock) {
-    await processOverseasStock(activePage, { session, setPage, onDialog });
-  }
+  await runStockPreparation(() => activePage, { session, setPage, onDialog });
 
   let rounds = 0;
   const maxRounds = CFG.minimal ? 1 : CFG.maxRounds;
@@ -1688,6 +1829,7 @@ module.exports = {
   processStockCategory,
   processRegularStock,
   processOverseasStock,
+  runStockPreparation,
   ensureTabActive,
   setRegularStockPageSize,
   selectAllRegularStockRows,

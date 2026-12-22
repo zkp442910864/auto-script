@@ -3,9 +3,11 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const { pipeline } = require('node:stream/promises');
 const { spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
 const { browserOptions, discoverBrowser } = require('../shared/browser-session');
+const { todaySnapshots, snapshotZip } = require('./snapshot-export');
 
 const ROOT = path.resolve(__dirname, '..');
 const LOGIN_TASK = { id: 'login', name: '登录与前置准备', directory: 'login-auto' };
@@ -67,6 +69,12 @@ function taskCommand(input) {
       throw new Error('overseasStock 必须是布尔值');
     }
     if (options.overseasStock === true) args.push('--overseas-stock');
+    if (options.switchShops !== undefined && typeof options.switchShops !== 'boolean') {
+      throw new Error('switchShops 必须是布尔值');
+    }
+    if (options.switchShops === true && ['dry', 'minimal', 'auto'].includes(input.mode)) {
+      args.push('--switch-shops');
+    }
   }
   if (task.id === 'packing' || task.id === 'all') {
     number('boxes', 1, 1, 100000, 'boxes');
@@ -87,6 +95,7 @@ function createApp({
   spawnProcess = spawn,
   runDir = path.join(ROOT, '.web-runs'),
   profileRoot = ROOT,
+  snapshotRoot = ROOT,
   checkBrowser = discoverBrowser,
   stallTimeoutMs = Number(process.env.AUTO_STALL_TIMEOUT_MS || 120000),
   forceKillTimeoutMs = Number(process.env.AUTO_FORCE_KILL_TIMEOUT_MS || 8000),
@@ -146,7 +155,7 @@ function createApp({
   }
   async function screenshots() {
     const groups = await Promise.all(TASKS.map(async (task) => {
-      const directory = path.join(ROOT, task.directory, 'shots');
+      const directory = path.join(snapshotRoot, task.directory, 'shots');
       let files;
       try { files = await fs.promises.readdir(directory, { withFileTypes: true }); } catch { return []; }
       return Promise.all(files.filter((file) => file.isFile() && /\.png$/i.test(file.name)).map(async (file) => {
@@ -226,13 +235,30 @@ function createApp({
         return;
       }
       if (request.method === 'GET' && url.pathname === '/api/shots') return json(response, 200, { shots: await screenshots() });
+      if (['GET', 'HEAD'].includes(request.method) && url.pathname === '/api/shots/export') {
+        const archive = await todaySnapshots(snapshotRoot, TASKS);
+        if (!archive.entries.length) {
+          response.writeHead(204, { 'Cache-Control': 'no-store' });
+          return response.end();
+        }
+        if (archive.tooLarge) return json(response, 413, { error: '今日快照过多，超出单个 ZIP 文件大小上限' });
+        response.writeHead(200, {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': `attachment; filename="${archive.filename}"`,
+          'Content-Length': archive.size,
+          'Cache-Control': 'no-store',
+        });
+        if (request.method === 'HEAD') return response.end();
+        await pipeline(snapshotZip(archive.entries), response);
+        return;
+      }
       if (request.method === 'GET' && (url.pathname.startsWith('/api/shots/') || url.pathname.startsWith('/api/dom/'))) {
         const parts = url.pathname.split('/');
         const task = TASKS.find((item) => item.id === parts[3]);
         const filename = decodeURIComponent(parts[4] || '');
         const isDom = parts[2] === 'dom';
         if (!task || parts.length !== 5 || path.basename(filename) !== filename || filename.includes('\\') || !(isDom ? /^manual-[\w.-]+\.json$/i : /^[\w.-]+\.png$/i).test(filename)) return json(response, 404, { error: '快照不存在' });
-        const directory = path.join(ROOT, task.directory, 'shots');
+        const directory = path.join(snapshotRoot, task.directory, 'shots');
         const file = path.join(directory, filename);
         const real = await fs.promises.realpath(file).catch(() => '');
         if (!real || path.dirname(real) !== await fs.promises.realpath(directory)) return json(response, 404, { error: '快照不存在' });

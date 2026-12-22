@@ -6,13 +6,29 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { chromium } = require('playwright-core');
-const { CFG, processRegularStock, processOverseasStock } = require('./index.js');
+const { CFG, processRegularStock, processOverseasStock, runStockPreparation } = require('./index.js');
 
-function buildRegularStockHtml() {
+const shops = ['店铺甲', '店铺乙', '店铺丙'];
+
+function shopHeader(shop) {
+  return `<div class="account-info_accountInfo__test" style="width:max-content">
+    <div class="account-info_mallInfo__test"><span data-testid="beast-core-ellipsis"><span>${shop}</span></span></div>
+    <div class="account-info_accountInfoSection__test" hidden>
+      <div class="account-info_renderMallList__test">${shops.map((name) => `
+        <div class="account-info_mallSection__test">
+          <div class="account-info_mallName__test">${name}</div>
+          ${name === shop ? '<span>当前登录</span>' : '<button class="account-info_operatorBtn__test">切换</button>'}
+        </div>`).join('')}</div>
+    </div>
+  </div>`;
+}
+
+function buildRegularStockHtml({ authorizationChecked, opensPopup, shop, authorizationRedirect } = {}) {
   return `<!doctype html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><title>普通备货建议</title></head>
 <body>
+  ${shop ? shopHeader(shop) : ''}
   <div class="tabs-top">
     <div class="TAB_cardLabel_5-120-1" data-testid="beast-core-tab-itemLabel" id="tab-regular">
       <span>常规备货</span><div>47</div>
@@ -81,8 +97,39 @@ function buildRegularStockHtml() {
   </ul>
   <div id="portal-root"></div>
   <div id="modal-root"></div>
+  ${authorizationChecked === undefined ? '' : `
+  <div data-testid="beast-core-modal" id="stock-authorization" style="position:fixed;inset:0;background:white">
+    <div>即将前往 Seller Central (全球) 的 「<span class="index-module__mallName___test">${shop || '测试店铺'}</span>」店铺</div>
+    ${authorizationChecked === null ? '<p>您授权您的账号ID和店铺名称在卖家中心各板块共享，并已阅读并同意隐私政策</p>' : `<label data-testid="beast-core-checkbox" data-checked="${authorizationChecked}">
+      <span data-testid="beast-core-checkbox-checkIcon"><input type="checkbox" ${authorizationChecked ? 'checked' : ''}></span>
+      您授权您的账号ID和店铺名称在卖家中心各板块共享，并已阅读并同意隐私政策
+    </label>`}
+    <button type="button">确认授权并前往</button>
+  </div>`}
   <script>
     window.__events = [];
+    const authorization = document.getElementById('stock-authorization');
+    if (authorization) {
+      const checkbox = authorization.querySelector('input');
+      checkbox?.addEventListener('change', () => {
+        checkbox.closest('label').dataset.checked = String(checkbox.checked);
+        window.__events.push('authorization:check');
+      });
+      authorization.querySelector('button').addEventListener('click', () => {
+        if (checkbox && !checkbox.checked) return;
+        window.__events.push('authorization:continue');
+        const redirect = ${JSON.stringify(authorizationRedirect ?? '')};
+        if (redirect) {
+          authorization.remove();
+          setTimeout(() => { location.href = redirect; }, 1500);
+        } else if (${Boolean(opensPopup)}) {
+          document.cookie = 'stockAuthorized=1; Path=/';
+          window.open('/stock/fully-mgt/order-manage', '_blank');
+        } else {
+          authorization.remove();
+        }
+      });
+    }
     function activate(target, others) {
       for (const el of others) el.classList.remove('TAB_active_5-120-1');
       target.classList.add('TAB_active_5-120-1');
@@ -146,6 +193,12 @@ function buildRegularStockHtml() {
     const modalRoot = document.getElementById('modal-root');
     btnBatchJoin.addEventListener('click', () => {
       window.__events.push('click:batchJoin');
+      if (${Boolean(shop)}) {
+        const history = JSON.parse(sessionStorage.getItem('stock-runs') || '[]');
+        const category = tabRegular.className.includes('TAB_active_') ? '常规' : '海外';
+        history.push([${JSON.stringify(shop ?? '')}, category]);
+        sessionStorage.setItem('stock-runs', JSON.stringify(history));
+      }
       modalRoot.innerHTML = '<div data-testid="beast-core-modal"><div data-testid="beast-core-modal-body">'
         + '<div class="components_confirmTitle__0topE">确认批量加入发货台吗？</div>'
         + '<div class="components_tips__0mBwF">已选中25</div>'
@@ -167,15 +220,64 @@ function buildRegularStockHtml() {
 }
 
 (async () => {
+  let authorizationChecked = false;
+  let shopSwitchFixture = false;
   const server = http.createServer((req, res) => {
+    if (shopSwitchFixture) {
+      const cookies = Object.fromEntries((req.headers.cookie || '').split('; ').map((item) => item.split('=')));
+      const shop = shops[Number(cookies.currentShop || 0)];
+      if (req.url === '/enter-stock') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(buildRegularStockHtml({ shop, authorizationChecked: null, authorizationRedirect: '/stock-authorized' }));
+        return;
+      }
+      if (req.url === '/stock-authorized') {
+        res.writeHead(302, { 'Set-Cookie': `stockShop=${shops.indexOf(shop)}; Path=/`, Location: '/stock/fully-mgt/order-manage' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      if (req.url === '/shipping-desk') {
+        res.end(`<!doctype html><meta charset="utf-8">${shopHeader(shop)}
+          <a href="/enter-stock" data-report-click-text="我的备货单">我的备货单</a>
+          <script>
+            const menu = document.querySelector('[class*="account-info_accountInfoSection__"]');
+            menu.parentElement.addEventListener('mouseenter', () => { menu.hidden = false; });
+            const shops = ${JSON.stringify(shops)};
+            for (const button of menu.querySelectorAll('button')) {
+              button.parentElement.addEventListener('click', () => {
+                const name = button.previousElementSibling.textContent;
+                document.cookie = 'currentShop=' + shops.indexOf(name) + '; Path=/';
+                location.reload();
+              });
+            }
+          </script>`);
+        return;
+      }
+      res.end(buildRegularStockHtml({ shop: shops[Number(cookies.stockShop || 0)] }));
+      return;
+    }
+    if (authorizationChecked === true && req.url !== '/shipping-desk' && !req.headers.cookie?.includes('stockAuthorized=1')) {
+      res.writeHead(302, { Location: '/shipping-desk' });
+      res.end();
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(buildRegularStockHtml());
+    const authorized = req.headers.cookie?.includes('stockAuthorized=1');
+    res.end(buildRegularStockHtml({
+      authorizationChecked: authorized ? undefined : authorizationChecked,
+      opensPopup: req.url === '/shipping-desk',
+    }));
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const baseUrl = `http://127.0.0.1:${server.address().port}/stock/fully-mgt/order-manage`;
   const origUrl = CFG.regularStockUrl;
+  const origShippingUrl = CFG.url;
   const origDry = CFG.dry;
   const origMinimal = CFG.minimal;
+  const origSwitchShops = CFG.switchShops;
+  const origRegularStock = CFG.regularStock;
+  const origOverseasStock = CFG.overseasStock;
   const origShotDir = CFG.shotDir;
   const tmpShotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'regular-stock-shots-'));
   CFG.regularStockUrl = baseUrl;
@@ -191,6 +293,8 @@ function buildRegularStockHtml() {
     const dryEvents = await page.evaluate(() => window.__events);
     assert.deepEqual(dryRes, { processedPages: 1, confirmedPages: 0 });
     assert.deepEqual(dryEvents, [
+      'authorization:check',
+      'authorization:continue',
       'tab:regular',
       'tab:pending',
       'pageSize:100',
@@ -201,6 +305,7 @@ function buildRegularStockHtml() {
     console.log('PASS dry mode:', dryEvents.join(' -> '));
 
     // 2. Auto mode: switches tabs, changes page size to 100, selects all, opens modal, clicks confirm
+    authorizationChecked = true;
     CFG.dry = false;
     const autoRes = await processRegularStock(page);
     const autoEvents = await page.evaluate(() => window.__events);
@@ -216,6 +321,7 @@ function buildRegularStockHtml() {
     console.log('PASS auto mode:', autoEvents.join(' -> '));
 
     // 3. Overseas dry mode: switches to 海外备货 (already active on load? reset to regular active first)
+    authorizationChecked = undefined;
     CFG.dry = true;
     const overseasDryRes = await processOverseasStock(page);
     const overseasDryEvents = await page.evaluate(() => window.__events);
@@ -264,10 +370,31 @@ function buildRegularStockHtml() {
       'modal:confirm',
     ]);
     console.log('PASS minimal mode:', minimalEvents.join(' -> '));
+
+    shopSwitchFixture = true;
+    CFG.url = new URL('/shipping-desk', baseUrl).href;
+    CFG.dry = true;
+    CFG.minimal = false;
+    CFG.switchShops = true;
+    CFG.regularStock = true;
+    CFG.overseasStock = true;
+    const multiShopPage = await browser.newPage();
+    await runStockPreparation(() => multiShopPage, {});
+    assert.deepEqual(
+      await multiShopPage.evaluate(() => JSON.parse(sessionStorage.getItem('stock-runs'))),
+      shops.flatMap((shop) => [[shop, '常规'], [shop, '海外']]),
+    );
+    assert.equal(await multiShopPage.getByTestId('beast-core-ellipsis').first().innerText(), shops[0]);
+    await multiShopPage.close();
+    console.log('PASS multi-shop mode: each shop processed once in order and original shop restored');
   } finally {
     CFG.regularStockUrl = origUrl;
+    CFG.url = origShippingUrl;
     CFG.dry = origDry;
     CFG.minimal = origMinimal;
+    CFG.switchShops = origSwitchShops;
+    CFG.regularStock = origRegularStock;
+    CFG.overseasStock = origOverseasStock;
     CFG.shotDir = origShotDir;
     fs.rmSync(tmpShotDir, { recursive: true, force: true });
     await browser.close();

@@ -20,6 +20,7 @@
         <h2>创建发货单 <span>↗</span></h2><p class="task-description">填写实际发货数，按仓库分组，批量创建发货单。</p>
         <div class="flow">常规/海外备货（可选） <span>→</span> 修改数量 <span>→</span> 选择仓库 <span>→</span> 创建发货单</div>
         <div class="fields"><label>实际发货数<input name="fill" type="number" min="1" max="99999999" value="99999" required><small>超出上限时，脚本自动填满</small></label><label>最多执行轮数<input name="maxRounds" type="number" min="1" max="10000" value="200" required><small>正式执行的轮数上限</small></label></div>
+        <label class="checkbox"><input name="switchShops" type="checkbox" checked>切换店铺（逐店处理备货单）</label>
         <label class="checkbox"><input name="regularStock" type="checkbox" checked>前置步骤 01：是否处理常规备货（批量加入发货台）</label>
         <label class="checkbox"><input name="overseasStock" type="checkbox" checked>前置步骤 02：是否处理海外备货（批量加入发货台）</label>
         <details class="compliance">
@@ -49,7 +50,15 @@
       <div class="terminal"><div class="terminal-bar"><div class="terminal-name"><span class="terminal-lights"><i></i><i></i><i></i></span><span id="run-title">等待执行</span></div><span id="run-status" class="run-status">IDLE</span></div><div id="logs" class="logs" role="log" aria-label="脚本实时输出" aria-live="off" tabindex="0"><div class="log-placeholder"><span>⌘</span><strong>准备就绪，等待你的指令</strong><p>点击上方任一操作，脚本输出将在这里实时显示。</p></div></div><div class="terminal-footer"><span id="run-time">尚未执行任务</span><span id="log-count">stdout / stderr · 实时同步</span></div></div>
       <p class="console-note"><span class="dot"></span>同一时间只运行一个任务。执行期间可手动停止；其他操作在任务结束后恢复。</p>
     </section>
-    <section class="snapshots" aria-labelledby="shots-title"><div class="section-heading"><div><span class="eyebrow">CAPTURED MOMENTS</span><h2 id="shots-title">页面快照</h2></div><span id="shot-count" class="muted">读取中</span></div><p class="mode-note">主动快照：在 Chrome 中手动操作到目标步骤，再点击「抓取当前页面」。可连续抓取，保存本次会话的标签页截图及各 frame 的 DOM，结束时点击「结束快照」。</p><div id="shots" class="shot-grid"></div><p id="shots-empty" class="empty" hidden>还没有快照，执行「快照」后会自动显示截图。</p></section>
+    <section class="snapshots" aria-labelledby="shots-title">
+      <div class="section-heading">
+        <div><span class="eyebrow">CAPTURED MOMENTS</span><h2 id="shots-title">页面快照</h2></div>
+        <div class="log-tools"><span id="shot-count" class="muted">读取中</span><button type="button" id="export-shots" disabled>导出今日快照</button></div>
+      </div>
+      <p id="export-shots-status" class="muted" role="status" hidden></p>
+      <p class="mode-note">主动快照：在 Chrome 中手动操作到目标步骤，再点击「抓取当前页面」。可连续抓取，保存本次会话的标签页截图及各 frame 的 DOM，结束时点击「结束快照」。</p>
+      <div id="shots" class="shot-grid"></div><p id="shots-empty" class="empty" hidden>还没有快照，执行「快照」后会自动显示截图。</p>
+    </section>
     <footer>本机 Chrome 运行 · 先在设置中完成登录与前置准备，再执行自动化流程<span>AUTO / LOCAL CONSOLE</span></footer>
   </main>
   <div id="settings-overlay" class="drawer-overlay"></div>

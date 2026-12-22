@@ -9,6 +9,7 @@ let capturing = false;
 let run = null;
 let runId = null;
 let shots = [];
+let exportingShots = false;
 let refreshPending = false;
 let instance = null;
 let revision = -1;
@@ -220,6 +221,7 @@ function controls() {
   if (moreToggle) moreToggle.disabled = false;
   if (moreClose) moreClose.disabled = false;
   $('#download').disabled = busy || !run;
+  $('#export-shots').disabled = busy || exportingShots;
   $('#browser-port').disabled = busy || $('#browser-mode').value === 'profile';
   $('#browser-check').disabled = busy || $('#browser-mode').value === 'profile';
   $('#browser-headless').disabled = busy;
@@ -503,6 +505,26 @@ async function stopRun() {
 $('#stop').addEventListener('click', stopRun);
 $('#login-stop').addEventListener('click', stopRun);
 $('#download').addEventListener('click', () => { window.location.href = '/api/log'; });
+$('#export-shots').addEventListener('click', async () => {
+  const url = '/api/shots/export';
+  const status = $('#export-shots-status');
+  exportingShots = true;
+  status.hidden = true;
+  controls();
+  try {
+    const response = await fetch(url, { method: 'HEAD' });
+    if (response.status === 204) throw new Error('今天还没有可导出的快照');
+    if (response.status === 413) throw new Error('今日快照过多，超出单个 ZIP 文件大小上限');
+    if (!response.ok) throw new Error('快照导出失败，请重试');
+    window.location.href = url;
+  } catch (error) {
+    status.textContent = error.message;
+    status.hidden = false;
+  } finally {
+    exportingShots = false;
+    controls();
+  }
+});
 document.addEventListener('click', (event) => {
   if (document.body.classList.contains('busy') && event.target.closest('a')) event.preventDefault();
 });
