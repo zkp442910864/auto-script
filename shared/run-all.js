@@ -10,7 +10,7 @@ const PROFILE_DIR = path.join(ROOT, 'shipping-auto', '.pw-profile');
 
 const COMMON_FLAGS = new Set(['--dry', '--debug', '--minimal', '--headless']);
 const COMMON_PREFIXES = ['--max-rounds=', '--slowmo=', '--browser=', '--browser-port=', '--browser-zoom=', '--headless=', '--cdp='];
-const SHIPPING_FLAGS = new Set(['--regular-stock', '--overseas-stock', '--switch-shops']);
+const SHIPPING_FLAGS = new Set(['--regular-stock', '--overseas-stock']);
 const SHIPPING_PREFIXES = ['--fill='];
 const PACKING_FLAGS = new Set(['--print-pack-labels']);
 const PACKING_PREFIXES = ['--boxes='];

@@ -28,7 +28,6 @@
  *   --slowmo=300     每步延迟（毫秒），默认 120，页面卡就调大
  *   --regular-stock  先执行前置步骤 01：到常规备货页全选并批量加入发货台，再走发货台流程
  *   --overseas-stock 先执行前置步骤 02：到海外备货页全选并批量加入发货台，再走发货台流程
- *   --switch-shops   对各店铺依次执行已启用的备货前置步骤，完成后切回原店铺
  *   --minimal        最小执行路线：常规/海外备货各仅选 1 条加入发货台，发货台仅改 1 条创建 1 轮
  *   --browser=auto --browser-port=9222  优先连接本机用户 Chrome，失败回退原方式
  *   --cdp=http://127.0.0.1:9222   连接已开远程调试的 Chrome，复用现有登录态
@@ -75,7 +74,7 @@ const CFG = {
   cdp: flagVal('cdp') || process.env.CDP || '',
   regularStock: hasFlag('regular-stock') || process.env.REGULAR_STOCK === '1',
   overseasStock: hasFlag('overseas-stock') || process.env.OVERSEAS_STOCK === '1',
-  switchShops: hasFlag('switch-shops'),
+  switchShops: false,
   minimal: hasFlag('minimal') || process.env.MINIMAL === '1',
   dry: hasFlag('dry') || process.env.DRY === '1',
   debug: hasFlag('debug') || process.env.DEBUG === '1',

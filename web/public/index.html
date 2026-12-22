@@ -20,7 +20,6 @@
         <h2>创建发货单 <span>↗</span></h2><p class="task-description">填写实际发货数，按仓库分组，批量创建发货单。</p>
         <div class="flow">常规/海外备货（可选） <span>→</span> 修改数量 <span>→</span> 选择仓库 <span>→</span> 创建发货单</div>
         <div class="fields"><label>实际发货数<input name="fill" type="number" min="1" max="99999999" value="99999" required><small>超出上限时，脚本自动填满</small></label><label>最多执行轮数<input name="maxRounds" type="number" min="1" max="10000" value="200" required><small>正式执行的轮数上限</small></label></div>
-        <label class="checkbox"><input name="switchShops" type="checkbox" checked>切换店铺（逐店处理备货单）</label>
         <label class="checkbox"><input name="regularStock" type="checkbox" checked>前置步骤 01：是否处理常规备货（批量加入发货台）</label>
         <label class="checkbox"><input name="overseasStock" type="checkbox" checked>前置步骤 02：是否处理海外备货（批量加入发货台）</label>
         <details class="compliance">

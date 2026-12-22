@@ -118,8 +118,115 @@ async function editInfo(page, code) {
     .filter({ hasText: /上传成功|验证成功/ }).first().waitFor({ timeout: 30000 });
 }
 
+function labelForm(page) {
+  return page.locator('.rocket-form-field-item').filter({ hasText: '商品主体实拍图' });
+}
+
+async function openLabelForm(page, spuId) {
+  const form = labelForm(page);
+  const empty = page.locator('.rocket-table-placeholder .rocket-empty-description')
+    .filter({ hasText: /^暂无数据$/ });
+  const rows = page.locator('.rocket-table-row');
+  const upload = spuId
+    ? rows.and(page.locator(`[data-row-key^="${spuId}--"]`)).locator('button').filter({ hasText: /^上传$/ }).first()
+    : null;
+  const result = (spuId ? form.or(empty).or(rows) : form.or(empty)).filter({ visible: true }).first();
+  const scope = page.locator('html');
+  await waitReady(scope, result, '目标商品实拍图查询结果');
+  if (!(await form.isVisible())) {
+    if (!upload || !(await upload.isVisible()) || !(await upload.isEnabled())) return false;
+    await upload.click();
+    await waitReady(scope, form, '商品主体实拍图表单');
+  }
+  if (spuId) {
+    const actual = await page.locator('.rocket-drawer:visible #spuId').innerText({ timeout: 5000 });
+    if (actual.trim() !== spuId) throw new Error('上传表单中的 SPU 与备货单目标不一致');
+  }
+  return true;
+}
+
+function complianceShopName(page) {
+  return page.locator('.agentseller-userinfo span').first();
+}
+
+async function openComplianceShopDialog(page) {
+  const dialog = page.locator('.rocket-modal:visible')
+    .filter({ has: page.locator('.rocket-modal-title').getByText('切换店铺', { exact: true }) });
+  if (await dialog.isVisible()) return dialog;
+  const switchButton = page.locator('.rocket-popover:visible button').filter({ hasText: /^切换$/ });
+  const header = complianceShopName(page);
+  if (!(await switchButton.isVisible())) {
+    await header.hover({ timeout: 5000 });
+    const opened = await switchButton.waitFor({ state: 'visible', timeout: 800 }).then(() => true, () => false);
+    if (!opened) await header.click({ timeout: 5000 });
+  }
+  await switchButton.click({ timeout: 5000 });
+  await dialog.waitFor({ state: 'visible', timeout: 5000 });
+  await dialog.locator('[class*="components_mall_item_name__"]').first().waitFor({ timeout: 5000 });
+  return dialog;
+}
+
+async function switchComplianceShop(page, name) {
+  const dialog = await openComplianceShopDialog(page);
+  const row = dialog.locator('[class*="components_mall_item__"]').filter({ has: page.getByText(name, { exact: true }) });
+  await row.locator('button').filter({ hasText: /^切换$/ }).click({ timeout: 5000 });
+  await dialog.waitFor({ state: 'hidden', timeout: 15000 });
+  await complianceShopName(page).and(page.getByText(name, { exact: true })).waitFor({ timeout: 15000 });
+}
+
+async function withMatchingLabel(page, action, log) {
+  await page.waitForLoadState('domcontentloaded');
+  const target = new URL(page.url());
+  const id = target.searchParams.get('spuId');
+  const spuId = /^\d+$/.test(id || '') ? id : null;
+  if (await openLabelForm(page, spuId)) {
+    await action(page);
+    return true;
+  }
+  if (!spuId) {
+    log('当前店铺暂无数据，链接缺少目标 SPU，跳过该商品');
+    return false;
+  }
+
+  const original = (await complianceShopName(page).innerText()).trim();
+  log(`商品合规：店铺「${original}」暂无该商品的数据`);
+  const dialog = await openComplianceShopDialog(page);
+  const shops = (await dialog.locator('[class*="components_mall_item_name__"]').allInnerTexts()).map(name => name.trim());
+  if (!original || !shops.includes(original) || shops.some(name => !name) || new Set(shops).size !== shops.length) {
+    throw new Error('无法确认合规中心店铺列表');
+  }
+  const candidates = shops.filter(name => name !== original);
+  try {
+    for (const shop of candidates) {
+      log(`商品合规：切换店铺 → ${shop}`);
+      await switchComplianceShop(page, shop);
+      if (page.url() !== target.href) await page.goto(target.href, { waitUntil: 'domcontentloaded' });
+      if (await openLabelForm(page, spuId)) {
+        await action(page);
+        return true;
+      }
+      log(`商品合规：店铺「${shop}」暂无该商品的数据`);
+    }
+    log('商品合规：所有店铺均暂无该商品的数据，跳过');
+    return false;
+  } finally {
+    if (!page.isClosed()) {
+      try {
+        if ((await complianceShopName(page).innerText({ timeout: 5000 })).trim() !== original) {
+          const close = page.locator('.rocket-drawer:visible .rocket-drawer-close').first();
+          if (await close.isVisible()) await close.click({ timeout: 5000 });
+          await switchComplianceShop(page, original);
+          log(`商品合规：已切回店铺「${original}」`);
+        }
+      } catch (error) {
+        log(`商品合规：未能切回店铺「${original}」：${error.message.split('\n')[0]}`);
+      }
+    }
+  }
+}
+
 async function replaceLabel(page, file) {
-  const section = page.locator('.rocket-form-field-item').filter({ hasText: '商品主体实拍图' });
+  const section = labelForm(page);
   const pictures = section.locator('span:has(> .rocket-image)').filter({ hasText: /^标签图$/ });
   await reveal(page.locator('html'), section, '合规中心「商品主体实拍图」表单');
   for (let count = await pictures.count(); count > 0; count--) {
@@ -177,11 +284,12 @@ async function handleFailures(page, { minimal, log, shot }) {
     for (const [index, link] of links.entries()) {
       log(`合规处理 ${index + 1}/${links.length}`);
       try {
-        await withPopup(page, link, label => {
+        let handled = false;
+        await withPopup(page, link, async label => {
           log('合规中心已打开，等待商品主体实拍图表单加载');
-          return processLabel(label, config, shot);
+          handled = await withMatchingLabel(label, target => processLabel(target, config, shot), log);
         }, shot);
-        log('标签识别成功');
+        if (handled) log('标签识别成功');
       } catch (error) {
         await shot(page, 'compliance-skip');
         log('合规处理跳过：' + error.message.split('\n').slice(0, 3).join(' '));
@@ -194,4 +302,4 @@ async function handleFailures(page, { minimal, log, shot }) {
   await modal.waitFor({ state: 'hidden' });
 }
 
-module.exports = { handleFailures, orderLinks };
+module.exports = { handleFailures, orderLinks, withMatchingLabel };

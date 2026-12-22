@@ -3,11 +3,65 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright-core');
-const { handleFailures, orderLinks } = require('./compliance');
+const { handleFailures, orderLinks, withMatchingLabel } = require('./compliance');
 const { createApp } = require('../web/server');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+
+test('合规中心按原 SPU 遍历店铺，找到后处理或全部无数据时跳过', async (context) => {
+  const browser = await chromium.launch({ channel: 'chrome' });
+  context.after(() => browser.close());
+  const page = await browser.newPage();
+  const shops = ['甲店', '乙店', '丙店'];
+  for (const available of [true, false]) {
+    await page.route('https://example.test/govern/**', route => route.fulfill({
+      contentType: 'text/html; charset=utf-8',
+      body: `<div class="agentseller-userinfo"><span onclick="menu.hidden=false">甲店</span></div>
+        <div id="menu" class="rocket-popover" hidden><button onclick="menu.hidden=true;dialog.hidden=false">切换</button></div>
+        <div class="rocket-modal" id="dialog" hidden><div class="rocket-modal-title">切换店铺</div>
+          ${shops.map((name, index) => `<div class="components_mall_item__test">
+            <span class="components_mall_item_name__test">${name}</span>
+            <button onclick="switchShop(${index})">切换</button></div>`).join('')}
+        </div>
+        <div id="loading" aria-busy="true" hidden>数据加载中</div>
+        <table><tbody id="results"></tbody></table>
+        <div class="rocket-drawer" id="drawer" hidden>
+          <div id="spuId">12345</div><div class="rocket-form-field-item">商品主体实拍图</div>
+          <button class="rocket-drawer-close" onclick="drawer.hidden=true">关闭</button>
+        </div>
+        <script>
+          const shops = ${JSON.stringify(shops)};
+          window.visited = [];
+          function show(index) {
+            const empty = '<tr class="rocket-table-placeholder"><td><p class="rocket-empty-description">暂无数据</p></td></tr>';
+            const target = '<tr class="rocket-table-row" data-row-key="12345--0--11"><td><button onclick="drawer.hidden=false">上传</button></td></tr>';
+            const unrelated = '<tr class="rocket-table-row" data-row-key="98765--0--11"><td><button onclick="spuId.textContent=98765;drawer.hidden=false">上传</button></td></tr>';
+            results.innerHTML = ${available} && index === 2 ? unrelated + target : empty;
+          }
+          function switchShop(index) {
+            visited.push(shops[index]);
+            document.querySelector('.agentseller-userinfo span').textContent = shops[index];
+            dialog.hidden = true;
+            loading.hidden = false;
+            setTimeout(() => { show(index); loading.hidden = true; }, 350);
+          }
+          show(0);
+        </script>`,
+    }));
+    await page.goto('https://example.test/govern/compliant-live-photos?scene=1&spuId=12345');
+    const processed = [];
+    const logs = [];
+    const result = await withMatchingLabel(page, async label => {
+      processed.push(await label.locator('#spuId').innerText());
+    }, message => logs.push(message));
+    assert.equal(result, available);
+    assert.deepEqual(processed, available ? ['12345'] : []);
+    assert.deepEqual(await page.evaluate(() => window.visited), ['乙店', '丙店', '甲店']);
+    assert.equal(logs.some(message => message.includes('所有店铺均暂无')), !available);
+    await page.unroute('https://example.test/govern/**');
+  }
+});
 
 test('本地控制台持久化配置，按订单处理两个弹窗并重试一次', async context => {
   const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'label-test-'));

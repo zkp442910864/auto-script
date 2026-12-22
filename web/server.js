@@ -69,12 +69,6 @@ function taskCommand(input) {
       throw new Error('overseasStock 必须是布尔值');
     }
     if (options.overseasStock === true) args.push('--overseas-stock');
-    if (options.switchShops !== undefined && typeof options.switchShops !== 'boolean') {
-      throw new Error('switchShops 必须是布尔值');
-    }
-    if (options.switchShops === true && ['dry', 'minimal', 'auto'].includes(input.mode)) {
-      args.push('--switch-shops');
-    }
   }
   if (task.id === 'packing' || task.id === 'all') {
     number('boxes', 1, 1, 100000, 'boxes');

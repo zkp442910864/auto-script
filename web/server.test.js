@@ -137,14 +137,13 @@ test('各模式映射为固定 Node 脚本，参数不通过 shell', () => {
   assert.ok(!taskCommand({ task: 'shipping', mode: 'manual', options: { overseasStock: true } }).args.includes('--overseas-stock'));
   for (const task of ['shipping', 'all']) {
     for (const mode of ['dry', 'minimal', 'auto']) {
-      assert.ok(taskCommand({ task, mode, options: { switchShops: true } }).args.includes('--switch-shops'));
+      assert.ok(!taskCommand({ task, mode, options: { switchShops: true } }).args.includes('--switch-shops'));
     }
   }
   for (const mode of ['probe', 'manual']) {
     assert.ok(!taskCommand({ task: 'shipping', mode, options: { switchShops: true } }).args.includes('--switch-shops'));
   }
   assert.ok(!taskCommand({ task: 'shipping', mode: 'auto', options: { switchShops: false } }).args.includes('--switch-shops'));
-  assert.throws(() => taskCommand({ task: 'shipping', mode: 'auto', options: { switchShops: 'yes' } }), /switchShops/);
   const bothArgs = taskCommand({ task: 'shipping', mode: 'auto', options: { regularStock: true, overseasStock: true } }).args;
   assert.ok(bothArgs.includes('--regular-stock') && bothArgs.includes('--overseas-stock'));
   assert.ok(taskCommand({ task: 'packing', mode: 'auto', options: { printPackLabels: true } }).args.includes('--print-pack-labels'));
