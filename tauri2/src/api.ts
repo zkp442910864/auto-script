@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { BootstrapSnapshot, ToolStatus, UpdateInfo } from './types';
+import type { BootstrapSnapshot, ToolStatus, UpdateInfo, UpdateResult } from './types';
 
 /**
  * 后端命令封装：命令名必须与 Rust `#[tauri::command]` 注册名一一对应。
@@ -21,8 +21,10 @@ export const api = {
   openBusinessDir: () => invoke<void>('open_business_dir'),
   /** 拉取日志环形缓冲快照（最近 1000 条）。 */
   getLogs: () => invoke<string[]>('get_logs'),
-  /** 检查更新（比对本地与远端 package.json 版本）。 */
+  /** 读取本地已安装的业务版本号（未初始化返回 null）。 */
+  businessVersion: () => invoke<string | null>('business_version'),
+  /** 检查更新（拉取远端业务版本 Tag 列表并与本地版本比对）。 */
   checkUpdate: () => invoke<UpdateInfo>('check_update'),
-  /** 执行更新（下载 zip → 过滤 → 覆盖 → 视情况装依赖 → 重启服务）。 */
-  performUpdate: () => invoke<void>('perform_update'),
+  /** 执行更新或切换到指定 Tag（省略 tag 时自动更新到最新业务 Tag）。 */
+  performUpdate: (tag?: string) => invoke<UpdateResult>('perform_update', tag ? { tag } : {}),
 };

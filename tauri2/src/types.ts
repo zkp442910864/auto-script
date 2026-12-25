@@ -53,10 +53,33 @@ export interface ToolStatus {
   detail: string | null;
 }
 
+/** 单个版本 Tag 相对本地版本的关系（Rust updater::VersionRelation）。 */
+export type VersionRelation = 'newer' | 'current' | 'older';
+
+/** Rust updater::VersionTag。 */
+export interface VersionTag {
+  /** Git 原始标签名（如 v1.0.22） */
+  tag: string;
+  /** 去掉前导 v 后的版本号（如 1.0.22） */
+  version: string;
+  /** 相对本地版本的关系；本地版本未知时为 null */
+  relation: VersionRelation | null;
+  /** 版本描述（来自 Git Tag 说明或对应提交主题）；未知时为 null */
+  description: string | null;
+}
+
 /** Rust updater::UpdateInfo。 */
 export interface UpdateInfo {
   hasUpdate: boolean;
   localVersion: string;
   remoteVersion: string | null;
+  latestTag: string | null;
+  availableTags: VersionTag[];
   message: string | null;
+}
+
+/** Rust updater::UpdateResult。 */
+export interface UpdateResult {
+  tag: string;
+  localVersion: string;
 }

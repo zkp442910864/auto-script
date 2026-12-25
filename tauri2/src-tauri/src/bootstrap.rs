@@ -152,6 +152,11 @@ pub fn snapshot(app: &AppHandle) -> BootstrapSnapshot {
     BootstrapSnapshot { stage, detail, progress, port, error }
 }
 
+/// 当前初始化流水线是否正在执行（供在线更新避免并发写业务目录）。
+pub fn is_running(app: &AppHandle) -> bool {
+    app.state::<BootstrapState>().running.load(Ordering::SeqCst)
+}
+
 /// 读取记录的「失败/中断阶段」：重试时从这里续跑。
 fn recorded_stage(app: &AppHandle) -> Option<Stage> {
     let state = app.state::<BootstrapState>();
@@ -391,7 +396,30 @@ pub fn fetch_code_blocking(app: &AppHandle, dir: &Path) -> anyhow::Result<()> {
     fs::create_dir_all(&staging)
         .map_err(|e| anyhow::anyhow!("创建中转目录失败（{}）：{e}", staging.display()))?;
 
-    let urls = config::archive_zip_urls();
+    let (source_label, urls) = match updater::resolve_latest_business_tag(&|line| log(app, line)) {
+        Ok(Some(latest)) => {
+            log(
+                app,
+                &format!("检测到最新版本标签：{}，将从该版本拉取业务代码。", latest.tag),
+            );
+            (latest.tag.clone(), config::tag_archive_zip_urls(&latest.tag))
+        }
+        Ok(None) => {
+            log(
+                app,
+                &format!("远端暂无业务版本标签，回退从 {} 分支拉取业务代码。", config::BRANCH),
+            );
+            (config::BRANCH.to_string(), config::archive_zip_urls())
+        }
+        Err(e) => {
+            log(
+                app,
+                &format!("获取版本标签失败（{e}），回退从 {} 分支拉取业务代码。", config::BRANCH),
+            );
+            (config::BRANCH.to_string(), config::archive_zip_urls())
+        }
+    };
+
     let zip_file = tempfile::Builder::new()
         .prefix("auto-console-bootstrap-")
         .suffix(".zip")
@@ -405,30 +433,41 @@ pub fn fetch_code_blocking(app: &AppHandle, dir: &Path) -> anyhow::Result<()> {
         |url| {
             last_logged.set(u8::MAX);
             proc_util::download_file(url, zip_file.path(), &|done, total| {
-                let pct = if total > 0 {
-                    ((done.saturating_mul(100)) / total).min(100) as u8
+                if total > 0 {
+                    let pct = ((done.saturating_mul(100)) / total).min(100) as u8;
+                    set_stage(
+                        app,
+                        Stage::FetchingCode,
+                        format!(
+                            "正在下载业务代码 {}（{} / {}）",
+                            source_label,
+                            config::format_size(done),
+                            config::format_size(total)
+                        ),
+                        Some(pct / 2), // 下载占整体进度的前半程
+                    );
+                    if pct % 25 == 0 && last_logged.get() != pct {
+                        last_logged.set(pct);
+                        log(app, &format!("下载进度 {pct}%"));
+                    }
                 } else {
-                    0
+                    set_stage(
+                        app,
+                        Stage::FetchingCode,
+                        format!(
+                            "正在下载业务代码 {}（已下载 {}）",
+                            source_label,
+                            config::format_size(done)
+                        ),
+                        None,
+                    );
+                    log(app, &format!("已下载 {} ...", config::format_size(done)));
                 };
-                set_stage(
-                    app,
-                    Stage::FetchingCode,
-                    format!(
-                        "正在下载业务代码（{} / {}）",
-                        config::format_size(done),
-                        config::format_size(total)
-                    ),
-                    Some(pct / 2), // 下载占整体进度的前半程
-                );
-                if pct % 25 == 0 && last_logged.get() != pct {
-                    last_logged.set(pct);
-                    log(app, &format!("下载进度 {pct}%"));
-                }
             })?;
             proc_util::validate_zip_file(zip_file.path())
         },
         |idx, total, url| {
-            log(app, &format!("下载业务代码（源 {idx}/{total}）：{url}"));
+            log(app, &format!("下载业务代码 {source_label}（源 {idx}/{total}）：{url}"));
         },
         |idx, total, _url, err| {
             if idx < total {
@@ -486,10 +525,7 @@ fn step_install_deps(app: &AppHandle) -> anyhow::Result<()> {
     }
     set_stage(app, Stage::InstallingDeps, "正在安装业务依赖（npm run setup）…", None);
     proc_util::install_dependencies_blocking(app, &dir)?;
-    if let Err(e) = fs::write(&stamp_path, fingerprint.as_bytes()) {
-        // 指纹写不进去只影响下次是否跳过，不影响本次初始化结果
-        log(app, &format!("依赖指纹写入失败（不影响启动）：{e}"));
-    }
+    record_deps_fingerprint(app, &dir);
     log(app, "业务依赖安装完成。");
     set_stage(app, Stage::InstallingDeps, "业务依赖安装完成。", Some(100));
     Ok(())
@@ -545,6 +581,16 @@ fn deps_stamp_path(app: &AppHandle) -> std::path::PathBuf {
     match app.path().app_data_dir() {
         Ok(dir) => dir.join(DEPS_STAMP_FILE),
         Err(_) => std::env::temp_dir().join(DEPS_STAMP_FILE),
+    }
+}
+
+/// 写入当前业务目录的依赖清单指纹（初始化与在线更新重装依赖后共用）。
+pub fn record_deps_fingerprint(app: &AppHandle, dir: &Path) {
+    let fingerprint = deps_fingerprint(dir);
+    let stamp_path = deps_stamp_path(app);
+    if let Err(e) = fs::write(&stamp_path, fingerprint.as_bytes()) {
+        // 指纹写不进去只影响下次是否跳过，不影响本次结果
+        log(app, &format!("依赖指纹写入失败（不影响启动）：{e}"));
     }
 }
 

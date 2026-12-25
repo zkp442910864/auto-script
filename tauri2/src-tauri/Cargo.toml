@@ -1,6 +1,6 @@
 [package]
 name = "auto-console-shell"
-version = "1.0.3"
+version = "1.0.4"
 description = "发货控制台桌面壳（零配置一体化）"
 edition = "2021"
 rust-version = "1.75"
@@ -27,6 +27,7 @@ semver = "1"
 tempfile = "3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1"
 
 # Unix 信号处理：SIGTERM / SIGINT / SIGHUP 也要优雅关闭业务服务子进程。
 # 信号终止不会触发 Tauri 的 RunEvent::Exit，缺了它就会留下孤儿 node 占住端口。

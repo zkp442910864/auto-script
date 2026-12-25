@@ -73,15 +73,6 @@ pub fn normalize_repo_url(url: &str) -> String {
     }
 }
 
-/// 远端 `package.json` 地址（GitHub raw；其他托管回退到 `/raw/` 路径）。
-pub fn raw_package_json_url() -> String {
-    let base = normalize_repo_url(REPO_URL);
-    if let Some(rest) = base.strip_prefix("https://github.com/") {
-        return format!("https://raw.githubusercontent.com/{rest}/{BRANCH}/package.json");
-    }
-    format!("{base}/raw/{BRANCH}/package.json")
-}
-
 /// 源码压缩包地址（GitHub archive，用于首次初始化与在线更新）。
 pub fn archive_zip_url() -> String {
     format!(
@@ -90,29 +81,70 @@ pub fn archive_zip_url() -> String {
     )
 }
 
-/// 远端 `package.json` 候选源列表（按优先级顺序：GitHub 直连 → 镜像代理 → jsDelivr CDN）。
-pub fn raw_package_json_urls() -> Vec<String> {
-    let primary = raw_package_json_url();
-    let mut urls = Vec::with_capacity(1 + GITHUB_MIRROR_PREFIXES.len() + 2);
-    urls.push(primary.clone());
-    for prefix in GITHUB_MIRROR_PREFIXES {
-        urls.push(format!("{prefix}{primary}"));
-    }
+/// 指定 Tag 的源码压缩包地址（GitHub archive）。
+pub fn tag_archive_zip_url(tag: &str) -> String {
+    let encoded = tag.trim().replace('+', "%2B");
+    format!(
+        "{}/archive/refs/tags/{encoded}.zip",
+        normalize_repo_url(REPO_URL)
+    )
+}
+
+/// Git Smart HTTP `info/refs` 地址（匿名可查全部 Tag，不受 GitHub API 每小时 60 次限流影响）。
+pub fn git_info_refs_url() -> String {
+    format!(
+        "{}.git/info/refs?service=git-upload-pack",
+        normalize_repo_url(REPO_URL)
+    )
+}
+
+/// Git Smart HTTP `git-upload-pack` 地址（配合 `filter=tree:0` 按需拉取 Tag 描述对象）。
+pub fn git_upload_pack_url() -> String {
+    format!("{}.git/git-upload-pack", normalize_repo_url(REPO_URL))
+}
+
+/// GitHub REST API Tag 列表地址（回退源）。
+pub fn github_tags_api_url() -> Option<String> {
     let base = normalize_repo_url(REPO_URL);
-    if let Some(rest) = base.strip_prefix("https://github.com/") {
-        urls.push(format!(
-            "https://fastly.jsdelivr.net/gh/{rest}@{BRANCH}/package.json"
-        ));
-        urls.push(format!(
-            "https://cdn.jsdelivr.net/gh/{rest}@{BRANCH}/package.json"
-        ));
-    }
-    urls
+    base.strip_prefix("https://github.com/")
+        .map(|rest| format!("https://api.github.com/repos/{rest}/tags?per_page=100"))
+}
+
+/// GitHub REST API 提交列表地址（Tag 描述的兜底回退源）。
+pub fn github_commits_api_url() -> Option<String> {
+    let base = normalize_repo_url(REPO_URL);
+    base.strip_prefix("https://github.com/")
+        .map(|rest| format!("https://api.github.com/repos/{rest}/commits?per_page=100"))
+}
+
+/// jsDelivr 包版本列表 API 地址（国内 CDN 兜底回退源）。
+pub fn jsdelivr_tags_api_url() -> Option<String> {
+    let base = normalize_repo_url(REPO_URL);
+    base.strip_prefix("https://github.com/")
+        .map(|rest| format!("https://data.jsdelivr.com/v1/packages/gh/{rest}"))
 }
 
 /// 源码压缩包候选源列表（按优先级顺序：GitHub 直连 → 镜像代理）。
 pub fn archive_zip_urls() -> Vec<String> {
-    let primary = archive_zip_url();
+    with_mirrors(archive_zip_url())
+}
+
+/// 指定 Tag 源码压缩包候选源列表（按优先级顺序：GitHub 直连 → 镜像代理）。
+pub fn tag_archive_zip_urls(tag: &str) -> Vec<String> {
+    with_mirrors(tag_archive_zip_url(tag))
+}
+
+/// Git Smart HTTP `info/refs` 候选源列表（按优先级顺序：GitHub 直连 → 镜像代理）。
+pub fn git_info_refs_urls() -> Vec<String> {
+    with_mirrors(git_info_refs_url())
+}
+
+/// Git Smart HTTP `git-upload-pack` 候选源列表（按优先级顺序：GitHub 直连 → 镜像代理）。
+pub fn git_upload_pack_urls() -> Vec<String> {
+    with_mirrors(git_upload_pack_url())
+}
+
+fn with_mirrors(primary: String) -> Vec<String> {
     let mut urls = Vec::with_capacity(1 + GITHUB_MIRROR_PREFIXES.len());
     urls.push(primary.clone());
     for prefix in GITHUB_MIRROR_PREFIXES {
@@ -171,13 +203,9 @@ mod tests {
         }
     }
 
-    /// 首次初始化与在线更新都依赖这两个 URL 指向固定分支。
+    /// 首次初始化的分支兜底 URL 必须指向固定分支。
     #[test]
     fn remote_urls_point_at_fixed_branch() {
-        assert_eq!(
-            raw_package_json_url(),
-            "https://raw.githubusercontent.com/zkp442910864/auto-script/main/package.json"
-        );
         assert_eq!(
             archive_zip_url(),
             "https://github.com/zkp442910864/auto-script/archive/refs/heads/main.zip"
@@ -186,20 +214,54 @@ mod tests {
 
     #[test]
     fn fallback_url_lists_start_with_primary_and_include_mirrors() {
-        let pkg_urls = raw_package_json_urls();
-        assert!(pkg_urls.len() >= 1 + GITHUB_MIRROR_PREFIXES.len() + 2);
-        assert_eq!(pkg_urls[0], raw_package_json_url());
-        assert!(pkg_urls.iter().any(|u| u.starts_with("https://ghfast.top/")));
-        assert!(pkg_urls
-            .iter()
-            .any(|u| u.starts_with("https://fastly.jsdelivr.net/gh/")));
-        assert!(pkg_urls.iter().all(|u| u.ends_with("/package.json")));
-
         let zip_urls = archive_zip_urls();
         assert_eq!(zip_urls.len(), 1 + GITHUB_MIRROR_PREFIXES.len());
         assert_eq!(zip_urls[0], archive_zip_url());
         assert!(zip_urls.iter().any(|u| u.starts_with("https://gh-proxy.com/")));
         assert!(zip_urls.iter().all(|u| u.ends_with("/main.zip")));
+    }
+
+    #[test]
+    fn tag_urls_point_at_refs_tags_and_include_mirrors() {
+        assert_eq!(
+            tag_archive_zip_url("v1.0.22"),
+            "https://github.com/zkp442910864/auto-script/archive/refs/tags/v1.0.22.zip"
+        );
+        assert_eq!(
+            tag_archive_zip_url("v1.0.0+build.1"),
+            "https://github.com/zkp442910864/auto-script/archive/refs/tags/v1.0.0%2Bbuild.1.zip"
+        );
+        let tag_zips = tag_archive_zip_urls("v1.0.22");
+        assert_eq!(tag_zips.len(), 1 + GITHUB_MIRROR_PREFIXES.len());
+        assert_eq!(tag_zips[0], tag_archive_zip_url("v1.0.22"));
+        assert!(tag_zips
+            .iter()
+            .all(|u| u.ends_with("/archive/refs/tags/v1.0.22.zip")));
+
+        let info_refs = git_info_refs_urls();
+        assert_eq!(info_refs.len(), 1 + GITHUB_MIRROR_PREFIXES.len());
+        assert_eq!(
+            info_refs[0],
+            "https://github.com/zkp442910864/auto-script.git/info/refs?service=git-upload-pack"
+        );
+        let upload_packs = git_upload_pack_urls();
+        assert_eq!(upload_packs.len(), 1 + GITHUB_MIRROR_PREFIXES.len());
+        assert_eq!(
+            upload_packs[0],
+            "https://github.com/zkp442910864/auto-script.git/git-upload-pack"
+        );
+        assert_eq!(
+            github_tags_api_url().as_deref(),
+            Some("https://api.github.com/repos/zkp442910864/auto-script/tags?per_page=100")
+        );
+        assert_eq!(
+            github_commits_api_url().as_deref(),
+            Some("https://api.github.com/repos/zkp442910864/auto-script/commits?per_page=100")
+        );
+        assert_eq!(
+            jsdelivr_tags_api_url().as_deref(),
+            Some("https://data.jsdelivr.com/v1/packages/gh/zkp442910864/auto-script")
+        );
     }
 
     #[test]

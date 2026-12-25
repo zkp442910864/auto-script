@@ -71,6 +71,7 @@ pub fn run() {
             bootstrap::restart_service,
             bootstrap::open_business_dir,
             service::get_logs,
+            updater::business_version,
             updater::check_update,
             updater::perform_update,
         ])

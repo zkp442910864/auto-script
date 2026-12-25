@@ -79,6 +79,7 @@ pub fn download_file(
     use std::io::Write;
 
     let client = reqwest::blocking::Client::builder()
+        .user_agent(concat!("auto-console-shell/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(300))
         .build()

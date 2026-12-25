@@ -8,8 +8,8 @@
 ## 1. 这是什么
 
 - 壳是「托管器」：不复刻业务界面，只在应用数据目录下准备好业务代码，起 `node web/server.js`；健康检查通过后在界面显示 `http://127.0.0.1:<端口>`，用户点「在浏览器中打开」按钮时才用系统浏览器访问。
-- 安装包里**不含**业务代码，也**不含** Node.js。首次启动从 GitHub 下载 `main` 分支的 archive zip 到本地；Node.js 缺失时引导自动安装。
-- 壳自己的窗口只有：顶栏（标题 + 阶段徽章 + 「打开业务目录」）、启动进度卡片、错误/更新横幅、操作按钮（在浏览器中打开 / 检查更新 / 重启服务）、运行环境卡片（Node.js / npm 两行）、日志面板（最多 1000 行，可暂停滚动）。业务操作全在浏览器里。
+- 安装包里**不含**业务代码，也**不含** Node.js。首次启动优先从最新业务版本 Tag 下载 GitHub archive zip 到本地（标签获取失败或暂无标签时回退 `main` 分支）；Node.js 缺失时引导自动安装。
+- 壳自己的窗口只有：顶栏（标题 + 阶段徽章 + 当前业务版本徽标 + 「打开业务目录」）、启动进度卡片（仅在初始化中/已停止/失败时显示，服务就绪后自动隐藏）、错误/版本更新面板、操作按钮（在浏览器中打开 / 检查更新与切换版本 / 重启服务）、运行环境卡片（Node.js / npm 两行）、日志面板（最多 1000 行，可暂停滚动）。业务操作全在浏览器里。
 
 ### 用户流程
 
@@ -38,16 +38,16 @@
 | --- | --- |
 | `src/main.tsx` | 入口；不使用 `StrictMode`，避免开发模式 effect 双跑导致事件重复订阅 |
 | `src/App.tsx` | 状态机与按钮：订阅 6 个事件、挂载时同步快照与历史日志、统一 busy 保护 |
-| `src/api.ts` | 9 个命令的封装，命令名必须与 Rust 注册名一致 |
+| `src/api.ts` | 10 个命令的封装，命令名必须与 Rust 注册名一致 |
 | `src/types.ts` | 与 Rust 结构体一一对应的 TypeScript 类型 |
 | `src/components/StatusBadge.tsx` | 顶部阶段徽章 |
 | `src/components/EnvCard.tsx` | Node.js / npm 两行 + 「安装 Node.js」按钮 |
 | `src/components/LogPanel.tsx` | 日志面板（等宽、自动滚动、可暂停） |
-| `src-tauri/src/lib.rs` | 插件注册、9 个命令注册、信号处理、契约测试 |
+| `src-tauri/src/lib.rs` | 插件注册、10 个命令注册、信号处理、契约测试 |
 | `src-tauri/src/config.rs` | 六个固定常量、业务目录解析、远端 URL 拼装、`business_ready` 判据 |
 | `src-tauri/src/bootstrap.rs` | 启动流水线：阶段推进、中转目录、搬移、依赖指纹、4 个命令 |
 | `src-tauri/src/service.rs` | 服务生命周期：端口选择、spawn、健康检查、优雅停止、崩溃监控、日志环形缓冲 |
-| `src-tauri/src/updater.rs` | zip 下载与安全解压、受保护路径、备份回滚、版本比较、2 个命令 |
+| `src-tauri/src/updater.rs` | Tag 版本拉取与过滤、zip 下载与安全解压、受保护路径、备份回滚、版本比较、3 个命令 |
 | `src-tauri/src/env_check.rs` | node / npm 自检、`which`、`npm_command`、三平台 Node.js 补装 |
 | `src-tauri/src/path_env.rs` | 子进程 PATH 构造（所有 spawn 必须经过它） |
 | `src-tauri/src/proc_util.rs` | 流式输出转发、HTTP 下载、`npm run setup` 封装 |
@@ -101,7 +101,7 @@
 
 ## 4. 前端 ↔ Rust 契约
 
-9 个命令（`lib.rs` 的 `generate_handler!`），前端全部无参调用，`AppHandle` 由 Tauri 注入：
+10 个命令（`lib.rs` 的 `generate_handler!`），`AppHandle` 由 Tauri 注入：
 
 | 命令 | 参数 | 返回 | 说明 |
 | --- | --- | --- | --- |
@@ -112,8 +112,9 @@
 | `restart_service` | 无 | `BootstrapSnapshot` | 停服务再启动，含健康检查 |
 | `open_business_dir` | 无 | `void` | 在系统文件管理器中打开业务目录 |
 | `get_logs` | 无 | `string[]` | 日志环形缓冲快照（最多 1000 行） |
-| `check_update` | 无 | `UpdateInfo` | 比对本地与远端 `package.json` 的 `version` |
-| `perform_update` | 无 | `void` | 下载 → 解压 → 备份 → 覆盖 → 视情况装依赖 → 重启 |
+| `business_version` | 无 | `string \| null` | 读取本地 `business/package.json` 版本号（未初始化返回 `null`） |
+| `check_update` | 无 | `UpdateInfo` | 拉取远端业务版本 Tag 列表（降序，含附注/提交描述），与本地版本比对并返回可选 Tag 清单 |
+| `perform_update` | `{ tag?: string }` | `UpdateResult` | 按指定 Tag（省略则取最新业务 Tag）下载 → 解压 → 完整性校验 → 备份 → 覆盖 → 视情况装依赖 → 重启 |
 
 6 个事件：
 
@@ -134,9 +135,9 @@
 | --- | --- | --- |
 | 打开业务目录 | 顶栏 | 任意命令执行中 |
 | 重试 | 错误横幅 | 仅 `stage === 'error'` 时出现 |
-| 执行更新 | 更新横幅 | 仅 `hasUpdate === true` 时出现 |
+| 更新 / 回退 / 重装所选版本 | 版本更新面板 | 任意命令执行中、初始化流水线运行中或未选版本 |
 | 在浏览器中打开 | 操作区 | `stage !== 'ready'` 或没有端口 |
-| 检查更新 | 操作区 | 任意命令执行中 |
+| 检查更新 / 切换版本 | 操作区 | 任意命令执行中或初始化流水线运行中 |
 | 重启服务 | 操作区 | 任意命令执行中，或 `stage === 'fetchingCode'` |
 | 安装 Node.js | 环境卡片 | 仅存在不通过的检测项时出现 |
 
@@ -144,24 +145,28 @@
 
 ## 5. 下载与更新
 
-首次初始化与在线更新共用同一套解压逻辑（`updater::extract_archive`），来源都是 GitHub archive：
+首次初始化与在线更新共用同一套解压逻辑（`updater::extract_archive`），默认均基于业务版本 Tag（`v<版本>`）拉取 GitHub archive，并支持在界面上选择任意指定 Tag 版本（升级、回退或重装）：
 
-- 源码包：`https://github.com/zkp442910864/auto-script/archive/refs/heads/main.zip`
-- 版本探针：`https://raw.githubusercontent.com/zkp442910864/auto-script/main/package.json`
-
-为避免国内直连 GitHub 失败，检查更新与下载源码包均支持**多源按顺序轮流回退**（`config::raw_package_json_urls()` / `config::archive_zip_urls()`）：先尝试 GitHub 直连，失败（含网络失败、超时、或镜像返回非法的 HTML/损坏 ZIP）后自动依次切换 `ghfast.top`、`gh-proxy.com`、`hk.gh-proxy.com`、`gh-proxy.org`（版本探针还额外回退到 `fastly.jsdelivr.net` / `cdn.jsdelivr.net`）。
+- 标签列表（多源按顺序回退）：
+  1. Git Smart HTTP：`https://github.com/zkp442910864/auto-script.git/info/refs?service=git-upload-pack`（直连 → `ghfast.top`、`gh-proxy.com`、`hk.gh-proxy.com`、`gh-proxy.org` 镜像；匿名可拉全量 Tag，不受 GitHub API 每小时 60 次限流限制）；
+  2. GitHub REST API：`https://api.github.com/repos/zkp442910864/auto-script/tags?per_page=100`；
+  3. jsDelivr CDN：`https://data.jsdelivr.com/v1/packages/gh/zkp442910864/auto-script`。
+- Tag 源码包：`https://github.com/zkp442910864/auto-script/archive/refs/tags/<tag>.zip`（同样按 GitHub 直连 → 镜像代理多源轮流回退；首次初始化若标签获取失败或暂无标签，自动回退 `main` 分支 archive）。
+- 业务标签过滤：仅保留合法业务语义化版本 Tag（如 `v1.0.22`、`v2.0.0-rc.1`），自动排除桌面壳 Release 标签（`shell-v*`）与其他非版本标签，并按 semver 降序排列。
+- 标签描述补充：`check_update` 通过 `POST .../git-upload-pack`（`filter=tree:0` + `deepen=1`，优先复用成功源并支持镜像回退）按需拉取附注标签说明与提交主题，缺失时尝试 GitHub Commits API 兜底；描述获取失败不会阻塞版本检查与切换。
 
 `perform_update` 的顺序：
 
-1. 清理上次更新被中断残留的临时文件（同目录下形如 `.<文件名>.autoupdate.tmp`）。
-2. 下载 zip 到 `tempfile`（文件名不可预测，drop 时自动删除，超时 300 秒）。
-3. 解压到临时目录（路径穿越防护 + 顶层目录剥离，见第 6 节）。
-4. 递归收集有效文件；受保护目录直接剪枝，残留临时文件跳过；收集为空则报「更新包内容为空或格式不正确」。
-5. 把**将被覆盖的现存文件**全量备份到 `<appData>/backups/<时间戳>/files/`，并写 `manifest.json`（含 `timestamp`、`zipUrl`、`overwrittenFiles`）。
-6. 逐个覆盖：先写同目录临时文件再 `rename` 原子替换。任一步失败立刻回滚——已覆盖的按备份恢复，新增的删除——并报「已回滚到更新前状态」。
-7. 只保留最近一次备份，更早的备份目录删除。
-8. 依赖清单（`package.json` / `package-lock.json`，含子目录）内容有变化才重跑 `npm run setup`；安装失败时报「文件已更新，但依赖安装失败」，文件不回滚。
-9. 更新前服务在运行 → 自动重启服务以应用更新。
+1. 检查初始化流水线未运行并占用更新互斥锁；解析目标 Tag（指定 Tag 做严格安全校验防路径/参数注入，未指定则解析最新业务 Tag）。
+2. 清理上次更新被中断残留的临时文件（同目录下形如 `.<文件名>.autoupdate.tmp`）。
+3. 按目标 Tag 多源下载 zip 到 `tempfile`（文件名不可预测，drop 时自动删除，超时 300 秒），并校验 ZIP 结构有效。
+4. 解压到临时目录（路径穿越防护 + 顶层目录剥离，见第 6 节），并校验解压结果包含 `web/server.js` 与 `package.json`。
+5. 递归收集有效文件；受保护目录直接剪枝，残留临时文件跳过；收集为空则报「更新包内容为空或格式不正确」。
+6. 把**将被覆盖的现存文件**全量备份到 `<appData>/backups/<时间戳>/files/`，并写 `manifest.json`（含 `timestamp`、`targetTag`、`zipUrl`、`overwrittenFiles`）。
+7. 逐个覆盖：先写同目录临时文件再 `rename` 原子替换。任一步失败立刻回滚——已覆盖的按备份恢复，新增的删除——并报「已回滚到更新前状态」。
+8. 只保留最近一次备份，更早的备份目录删除。
+9. 依赖清单（`package.json` / `package-lock.json`，含子目录）内容有变化才重跑 `npm run setup` 并更新依赖指纹；安装失败时报「文件已更新，但依赖安装失败」，文件不回滚。
+10. 更新前服务在运行 → 自动重启服务以应用更新；返回 `{ tag, localVersion }`。
 
 其他行为：
 
@@ -258,11 +263,11 @@ pnpm build         # tsc --noEmit && vite build → dist/
 
 ```bash
 cd tauri2/src-tauri
-cargo test         # 74 个单元测试，不访问外网、不需要本机 Chrome
+cargo test         # 92 个单元测试，不访问外网、不需要本机 Chrome
 cargo check        # 快速类型检查
 ```
 
-测试分布：`bootstrap` 12、`updater` 31、`service` 9、`config` 6、`path_env` 6、`env_check` 5、`lib` 契约测试 5。以 `cargo test --lib -- --list` 输出为准。
+测试分布：`bootstrap` 12、`updater` 43、`service` 9、`config` 7、`path_env` 6、`env_check` 5、`lib` 契约测试 5（共 92 个，含 `proc_util` 3 个等）。以 `cargo test --lib -- --list` 输出为准。
 
 - 用例覆盖：阶段序列与序列化名、快照字段名、依赖指纹变化与缺失、搬移语义（入口文件最后移动、同名整体替换）、残留中转目录识别、端口探测与区间耗尽、退出清理幂等、PATH 顺序与 nvm 降序、版本比较（预发布、build metadata、非标准串）、受保护路径的组合绕过与误拦截、真实 zip 的穿越条目必须中止整包。
 - 改 `App.tsx` / `api.ts` 后必须重跑 `cargo test`：命令名、事件名、禁用的设置页符号都由契约测试扫描前端源码，改错直接红。

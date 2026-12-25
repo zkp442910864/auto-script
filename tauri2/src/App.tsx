@@ -8,6 +8,8 @@ import type {
   StatusSnapshot,
   ToolStatus,
   UpdateInfo,
+  UpdateResult,
+  VersionTag,
 } from './types';
 import { StatusBadge } from './components/StatusBadge';
 import { EnvCard } from './components/EnvCard';
@@ -28,6 +30,71 @@ const STAGE_HINTS: Record<Stage, string> = {
   error: '初始化中断，点击「重试」会从失败的阶段继续，不会从头再来。',
 };
 
+const BOOTSTRAPPING_STAGES: ReadonlySet<Stage> = new Set([
+  'checkingEnv',
+  'installingNode',
+  'fetchingCode',
+  'installingDeps',
+  'starting',
+]);
+
+function formatVersionLabel(version: string): string {
+  return /^\d/.test(version) ? `v${version}` : version;
+}
+
+function truncateDescription(text: string, maxChars = 42): string {
+  const normalized = text.trim();
+  const chars = Array.from(normalized);
+  if (chars.length <= maxChars) return normalized;
+  return `${chars.slice(0, maxChars - 1).join('')}…`;
+}
+
+function formatTagOption(item: VersionTag, latestTag: string | null): string {
+  const badges: string[] = [];
+  if (item.tag === latestTag) badges.push('最新');
+  if (item.relation === 'current') badges.push('当前');
+  const head = badges.length > 0 ? `${item.tag}（${badges.join('、')}）` : item.tag;
+  if (!item.description) return head;
+  return `${head} - ${truncateDescription(item.description)}`;
+}
+
+function actionLabelForTag(item: VersionTag | undefined, fallbackTag: string): string {
+  if (!item) return `切换到 ${fallbackTag}`;
+  switch (item.relation) {
+    case 'newer':
+      return `更新到 ${item.tag}`;
+    case 'older':
+      return `回退到 ${item.tag}`;
+    case 'current':
+      return `重装 ${item.tag}`;
+    default:
+      return `切换到 ${item.tag}`;
+  }
+}
+
+function reconcileUpdateInfoAfterSwitch(prev: UpdateInfo, result: UpdateResult): UpdateInfo {
+  const installedIndex = prev.availableTags.findIndex((t) => t.tag === result.tag);
+  const availableTags =
+    installedIndex >= 0
+      ? prev.availableTags.map((item, idx): VersionTag => {
+          if (item.tag === result.tag || item.version === result.localVersion) {
+            return { ...item, relation: 'current' };
+          }
+          return { ...item, relation: idx < installedIndex ? 'newer' : 'older' };
+        })
+      : prev.availableTags;
+  const hasUpdate =
+    availableTags.length > 0
+      ? availableTags[0].relation === 'newer'
+      : prev.remoteVersion !== null && prev.remoteVersion !== result.localVersion;
+  return {
+    ...prev,
+    hasUpdate,
+    localVersion: result.localVersion,
+    availableTags,
+  };
+}
+
 export default function App() {
   const [boot, setBoot] = useState<BootstrapSnapshot | null>(null);
   const [svc, setSvc] = useState<StatusSnapshot | null>(null);
@@ -35,9 +102,14 @@ export default function App() {
   const [lines, setLines] = useState<string[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [localVersion, setLocalVersion] = useState<string | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [selectedTag, setSelectedTag] = useState<string>('');
+  const [updatingTag, setUpdatingTag] = useState<string | null>(null);
+  const [updateNotice, setUpdateNotice] = useState<string | null>(null);
 
   const stage: Stage = boot?.stage ?? 'checkingEnv';
+  const isBootstrapping = BOOTSTRAPPING_STAGES.has(stage);
   const port = boot?.port ?? svc?.port ?? null;
   /** 崩溃细节来自 service-status；流水线自己的失败原因在 boot.error。 */
   const crashDetail =
@@ -102,8 +174,23 @@ export default function App() {
       } catch {
         /* 环境检测失败时由流水线错误条提示 */
       }
+      const version = await api.businessVersion().catch(() => null);
+      if (version) setLocalVersion(version);
     })();
   }, []);
+
+  // 启动流水线完成后刷新一次当前本地业务版本
+  useEffect(() => {
+    if (isBootstrapping) return;
+    void api
+      .businessVersion()
+      .then((version) => {
+        if (version) setLocalVersion(version);
+      })
+      .catch(() => {
+        /* 忽略版本读取失败 */
+      });
+  }, [isBootstrapping, stage]);
 
   const handleInstallNode = () =>
     void guard('installNode', async () => {
@@ -122,13 +209,32 @@ export default function App() {
 
   const handleCheckUpdate = () =>
     void guard('checkUpdate', async () => {
-      setUpdateInfo(await api.checkUpdate());
+      setUpdateNotice(null);
+      const info = await api.checkUpdate();
+      setUpdateInfo(info);
+      if (info.localVersion && info.localVersion !== '未初始化') {
+        setLocalVersion(info.localVersion);
+      }
+      setSelectedTag(info.latestTag ?? info.availableTags[0]?.tag ?? '');
     });
 
-  const handlePerformUpdate = () =>
+  const handlePerformUpdate = (targetTag?: string) =>
     void guard('update', async () => {
-      setUpdateInfo(null);
-      await api.performUpdate();
+      setUpdateNotice(null);
+      setUpdatingTag(targetTag ?? updateInfo?.latestTag ?? null);
+      try {
+        const result = await api.performUpdate(targetTag);
+        setLocalVersion(result.localVersion);
+        setSelectedTag(result.tag);
+        setUpdateInfo((prev) =>
+          prev ? reconcileUpdateInfoAfterSwitch(prev, result) : prev,
+        );
+        setUpdateNotice(
+          `已切换至版本 ${result.tag}（当前业务版本：${formatVersionLabel(result.localVersion)}）`,
+        );
+      } finally {
+        setUpdatingTag(null);
+      }
     });
 
   const handleOpenBusinessDir = () =>
@@ -144,14 +250,32 @@ export default function App() {
   };
 
   const canOpenBrowser = stage === 'ready' && port !== null;
-  const showProgress = boot !== null && boot.progress !== null;
-  const showProgressBar = showProgress && stage !== 'ready' && stage !== 'stopped';
+  const showProgressCard = stage !== 'ready';
+  const showProgressBar =
+    boot !== null && boot.progress !== null && showProgressCard && stage !== 'stopped';
+  const selectedTagItem = updateInfo?.availableTags.find((item) => item.tag === selectedTag);
+  const currentTagItem = updateInfo?.availableTags.find(
+    (item) => item.relation === 'current',
+  );
+  const canManageVersion = busy === null && !isBootstrapping;
 
   return (
     <div className="app">
       <header className="topbar">
         <h1>发货控制台</h1>
         <StatusBadge stage={stage} port={port} />
+        {localVersion && (
+          <span
+            className="version-chip"
+            title={
+              currentTagItem?.description
+                ? `当前已安装的业务代码版本：${currentTagItem.description}`
+                : '当前已安装的业务代码版本'
+            }
+          >
+            代码 {formatVersionLabel(localVersion)}
+          </span>
+        )}
         <div className="spacer" />
         <button
           className="link"
@@ -177,34 +301,106 @@ export default function App() {
         </div>
       )}
 
-      <section className="card progress-card">
-        <h2>启动进度</h2>
-        <p className="progress-detail">{boot?.detail ?? '正在启动…'}</p>
-        {showProgressBar && boot && (
-          <div className="progress-track">
-            <div className="progress-fill" style={{ width: `${boot.progress ?? 0}%` }} />
-          </div>
-        )}
-        <p className="muted">{STAGE_HINTS[stage]}</p>
-      </section>
-
-      {updateInfo && (
-        <div className="banner update-banner">
-          <span className="banner-text">
-            {updateInfo.message
-              ? updateInfo.message
-              : updateInfo.hasUpdate
-                ? `发现新版本：${updateInfo.localVersion} → ${updateInfo.remoteVersion}`
-                : `已是最新版本（${updateInfo.localVersion}）`}
-          </span>
-          {updateInfo.hasUpdate && (
-            <button onClick={handlePerformUpdate} disabled={busy !== null}>
-              执行更新
-            </button>
+      {showProgressCard && (
+        <section className="card progress-card">
+          <h2>启动进度</h2>
+          <p className="progress-detail">{boot?.detail ?? '正在启动…'}</p>
+          {showProgressBar && boot && (
+            <div className="progress-track">
+              <div className="progress-fill" style={{ width: `${boot.progress ?? 0}%` }} />
+            </div>
           )}
-          <button className="ghost" onClick={() => setUpdateInfo(null)}>
-            关闭
-          </button>
+          <p className="muted">{STAGE_HINTS[stage]}</p>
+        </section>
+      )}
+
+      {(updateInfo || updateNotice) && (
+        <div className="banner update-banner update-panel">
+          <div className="update-panel-header">
+            <span className="banner-text">
+              {updateInfo?.message
+                ? updateInfo.message
+                : updateInfo?.hasUpdate
+                  ? `发现新版本：当前 ${formatVersionLabel(updateInfo.localVersion)} → 最新 ${updateInfo.latestTag ?? formatVersionLabel(updateInfo.remoteVersion ?? '')}`
+                  : updateInfo
+                    ? `已是最新版本（当前 ${formatVersionLabel(updateInfo.localVersion)}）`
+                    : updateNotice}
+            </span>
+            <div className="update-panel-head-actions">
+              <button onClick={handleCheckUpdate} disabled={!canManageVersion}>
+                {busy === 'checkUpdate' ? '检查中…' : '刷新标签'}
+              </button>
+              <button
+                className="ghost"
+                onClick={() => {
+                  setUpdateInfo(null);
+                  setUpdateNotice(null);
+                }}
+                disabled={busy === 'update'}
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+
+          {updateInfo && updateNotice && <div className="update-notice">{updateNotice}</div>}
+
+          {updateInfo && updateInfo.availableTags.length > 0 && (
+            <>
+              <div className="update-panel-controls">
+                <label className="version-select-label" htmlFor="version-tag-select">
+                  指定版本
+                </label>
+                <select
+                  id="version-tag-select"
+                  className="version-select"
+                  value={selectedTag}
+                  onChange={(e) => setSelectedTag(e.target.value)}
+                  disabled={!canManageVersion}
+                  title={selectedTagItem?.description ?? selectedTag}
+                >
+                  {updateInfo.availableTags.map((item) => (
+                    <option key={item.tag} value={item.tag}>
+                      {formatTagOption(item, updateInfo.latestTag)}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  className="primary"
+                  onClick={() => handlePerformUpdate(selectedTag)}
+                  disabled={!canManageVersion || !selectedTag}
+                >
+                  {busy === 'update'
+                    ? `正在切换到 ${updatingTag ?? selectedTag}…`
+                    : actionLabelForTag(selectedTagItem, selectedTag)}
+                </button>
+                {updateInfo.hasUpdate &&
+                  updateInfo.latestTag &&
+                  selectedTag !== updateInfo.latestTag && (
+                    <button
+                      onClick={() => handlePerformUpdate(updateInfo.latestTag ?? undefined)}
+                      disabled={!canManageVersion}
+                    >
+                      更新到最新 ({updateInfo.latestTag})
+                    </button>
+                  )}
+                <span className="update-tag-count">
+                  共 {updateInfo.availableTags.length} 个 Tag
+                </span>
+              </div>
+              {selectedTagItem?.description && (
+                <div className="update-tag-desc">
+                  <span className="update-tag-desc-label">
+                    {selectedTagItem.tag} 说明：
+                  </span>
+                  <span>{selectedTagItem.description}</span>
+                </div>
+              )}
+              <p className="update-panel-hint">
+                从 Git Tag 拉取代码，支持升级、回退或重装指定版本；登录态、截图、日志与已安装依赖会自动保留。
+              </p>
+            </>
+          )}
         </div>
       )}
 
@@ -217,8 +413,8 @@ export default function App() {
         >
           在浏览器中打开
         </button>
-        <button onClick={handleCheckUpdate} disabled={busy !== null}>
-          检查更新
+        <button onClick={handleCheckUpdate} disabled={!canManageVersion}>
+          {busy === 'checkUpdate' ? '正在检查版本…' : '检查更新 / 切换版本'}
         </button>
         <button onClick={handleRestart} disabled={busy !== null || stage === 'fetchingCode'}>
           重启服务

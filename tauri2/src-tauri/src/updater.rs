@@ -1,5 +1,5 @@
-//! 在线更新：GitHub zip 下载 → 剥顶层目录 → 排除受保护路径 → 备份 → 覆盖业务目录
-//! → 依赖清单有变化则自动重跑依赖安装 → 服务在运行则重启。
+//! 在线更新：查询远端业务版本 Tag → 按最新 Tag 或用户指定 Tag 下载 GitHub zip → 剥顶层目录
+//! → 排除受保护路径 → 备份 → 覆盖业务目录 → 依赖清单有变化则自动重跑依赖安装 → 服务在运行则重启。
 //!
 //! 首次初始化（[`crate::bootstrap::fetch_code_blocking`]）复用本模块的安全解压
 //! [`extract_archive`]：两条路径共用同一套路径穿越防护与顶层目录剥离逻辑。
@@ -21,10 +21,11 @@
 //! - 任意层级的 `node_modules/` 与 `.git/`
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -63,6 +64,29 @@ const KNOWN_TOP_LEVEL: &[&str] = &[
     "node_modules",
 ];
 
+/// 单个版本标签相对于本地版本的关系（用于前端展示升级/当前/回退提示）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VersionRelation {
+    Newer,
+    Current,
+    Older,
+}
+
+/// 远端可用的业务版本 Tag 条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionTag {
+    /// Git 原始标签名（如 `v1.0.22`），用于拼装 `/archive/refs/tags/<tag>.zip`
+    pub tag: String,
+    /// 去掉前导 `v` 后的展示版本号（如 `1.0.22`）
+    pub version: String,
+    /// 相对当前本地版本的关系；本地版本未知时为 `None`
+    pub relation: Option<VersionRelation>,
+    /// 该版本 Tag 的描述（来自 Git 附注标签说明或对应提交主题），未知时为 `None`
+    pub description: Option<String>,
+}
+
 /// 更新检查结果。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,7 +94,39 @@ pub struct UpdateInfo {
     pub has_update: bool,
     pub local_version: String,
     pub remote_version: Option<String>,
+    pub latest_tag: Option<String>,
+    pub available_tags: Vec<VersionTag>,
     pub message: Option<String>,
+}
+
+/// 执行更新 / 切换版本后的返回结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateResult {
+    /// 实际安装的 Git Tag 名（如 `v1.0.22`）
+    pub tag: String,
+    /// 更新完成后本地 `package.json` 读出的版本号
+    pub local_version: String,
+}
+
+/// 全局更新互斥锁：防止并发执行两次覆盖式更新把业务目录写乱。
+static UPDATING: AtomicBool = AtomicBool::new(false);
+
+struct UpdateGuard;
+
+impl UpdateGuard {
+    fn acquire() -> anyhow::Result<Self> {
+        if UPDATING.swap(true, AtomicOrdering::SeqCst) {
+            anyhow::bail!("更新正在进行中，请等待当前更新完成。");
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for UpdateGuard {
+    fn drop(&mut self) {
+        UPDATING.store(false, AtomicOrdering::SeqCst);
+    }
 }
 
 /// 覆盖计划项。
@@ -103,23 +159,62 @@ fn emit_log(app: &AppHandle, line: &str) {
 /// 构造 HTTP 客户端。
 fn http_client(timeout: Duration) -> anyhow::Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
+        .user_agent(concat!("auto-console-shell/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(timeout.min(Duration::from_secs(8)))
         .timeout(timeout)
         .build()
         .map_err(|e| anyhow::anyhow!("创建 HTTP 客户端失败：{e}"))
 }
 
-/// 同步 GET 文本。
-fn fetch_text(url: &str) -> anyhow::Result<String> {
-    http_client(Duration::from_secs(15))?
-        .get(url)
+/// 同步 GET 原始字节（用于 Git Smart HTTP `info/refs`）。
+fn fetch_bytes(url: &str, accept: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    let client = http_client(Duration::from_secs(15))?;
+    let mut req = client.get(url);
+    if let Some(header) = accept {
+        req = req.header("Accept", header);
+    }
+    req.send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.bytes())
+        .map(|b| b.to_vec())
+        .map_err(|e| anyhow::anyhow!("网络请求失败：{e}"))
+}
+
+/// 同步 POST 原始字节（用于 Git Smart HTTP `git-upload-pack`）。
+fn post_bytes(
+    url: &str,
+    body: &[u8],
+    content_type: &str,
+    accept: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let client = http_client(Duration::from_secs(20))?;
+    client
+        .post(url)
+        .header("Content-Type", content_type)
+        .header("Accept", accept)
+        .body(body.to_vec())
         .send()
+        .and_then(|r| r.error_for_status())
+        .and_then(|r| r.bytes())
+        .map(|b| b.to_vec())
+        .map_err(|e| anyhow::anyhow!("网络请求失败：{e}"))
+}
+
+/// 同步 GET 文本（用于 GitHub API / jsDelivr API）。
+fn fetch_text(url: &str, accept: Option<&str>) -> anyhow::Result<String> {
+    let client = http_client(Duration::from_secs(15))?;
+    let mut req = client.get(url);
+    if let Some(header) = accept {
+        req = req.header("Accept", header);
+    }
+    req.send()
         .and_then(|r| r.error_for_status())
         .and_then(|r| r.text())
         .map_err(|e| anyhow::anyhow!("网络请求失败：{e}"))
 }
 
 /// 从远端 `package.json` 文本中解析 `version` 字段。
+#[cfg(test)]
 fn parse_package_version(body: &str) -> anyhow::Result<String> {
     serde_json::from_str::<serde_json::Value>(body)
         .map_err(|e| anyhow::anyhow!("远端 package.json 格式无效：{e}"))?
@@ -196,6 +291,796 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Tag 校验、过滤、排序与多源解析
+// ---------------------------------------------------------------------------
+
+/// 校验 Git Tag 名是否安全合法（防止拼入 URL 时出现路径穿越、查询参数注入等风险）。
+pub(crate) fn validate_tag_name(tag: &str) -> Result<String, String> {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        return Err("版本标签不能为空".to_string());
+    }
+    if trimmed.len() > 128 {
+        return Err(format!("版本标签过长：{}", trimmed.len()));
+    }
+    if trimmed.starts_with('.') || trimmed.starts_with('-') || trimmed.ends_with('.') {
+        return Err(format!("版本标签格式不合法：{trimmed}"));
+    }
+    if trimmed.contains("..") {
+        return Err(format!("版本标签不得包含连续点号：{trimmed}"));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return Err(format!("版本标签包含不允许的字符：{trimmed}"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 判断一个 Git Tag 是否属于业务代码版本标签（如 `v1.0.22`、`v2.0.0-rc.1`），
+/// 自动排除桌面壳 Release 标签（`shell-v1.0.3`）、日期标签（`2026-12-25`）及其他非版本标签。
+///
+/// 返回 `(原始 tag 名, 去掉前导 v 的版本号)`。
+pub(crate) fn parse_business_tag(tag: &str) -> Option<(String, String)> {
+    let clean = validate_tag_name(tag).ok()?;
+    let ver = clean
+        .strip_prefix('v')
+        .or_else(|| clean.strip_prefix('V'))
+        .unwrap_or(&clean);
+    let (core, _) = match ver.find(|c: char| c == '-' || c == '+') {
+        Some(idx) => ver.split_at(idx),
+        None => (ver, ""),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    if !parts
+        .iter()
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let normalized = normalize_version(ver);
+    semver::Version::parse(&normalized).ok()?;
+    let version = ver.to_string();
+    Some((clean, version))
+}
+
+/// 判断本地版本串是否可作为有效 semver 参与关系判定（过滤 `"未知"` / `"未初始化"`）。
+fn is_valid_local_version(local: &str) -> bool {
+    parse_business_tag(local).is_some()
+}
+
+/// 过滤出合法的业务版本 Tag，去重并按版本号从高到低排序。
+pub(crate) fn filter_and_sort_business_tags(
+    raw_tags: Vec<String>,
+    local_version: Option<&str>,
+) -> Vec<VersionTag> {
+    let valid_local = local_version.filter(|v| is_valid_local_version(v));
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut tags: Vec<VersionTag> = Vec::new();
+
+    for raw in raw_tags {
+        let Some((tag, version)) = parse_business_tag(&raw) else {
+            continue;
+        };
+        if !seen.insert(tag.clone()) {
+            continue;
+        }
+        let relation = valid_local.map(|local| match compare_versions(&version, local) {
+            Ordering::Greater => VersionRelation::Newer,
+            Ordering::Equal => VersionRelation::Current,
+            Ordering::Less => VersionRelation::Older,
+        });
+        tags.push(VersionTag { tag, version, relation, description: None });
+    }
+
+    tags.sort_by(|a, b| {
+        compare_versions(&b.version, &a.version).then_with(|| b.tag.cmp(&a.tag))
+    });
+    tags
+}
+
+/// 解析到的远端 Tag 元数据（供 `check_update` 拉取描述使用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteTagRef {
+    pub tag: String,
+    /// `refs/tags/<tag>` 本身指向的 OID（附注标签为 tag 对象，轻量标签为 commit）
+    pub oid: Option<String>,
+    /// 解引用后的提交 OID（附注标签来自 `^{}`，轻量标签与 `oid` 相同；GitHub API 亦提供）
+    pub commit_oid: Option<String>,
+}
+
+/// 解析 Git Smart HTTP `info/refs?service=git-upload-pack` 响应中的全部 Tag 引用与 OID。
+pub(crate) fn parse_git_info_refs_entries(body: &[u8]) -> anyhow::Result<Vec<RemoteTagRef>> {
+    let mut pos = 0usize;
+    let mut saw_git_data = false;
+    let mut refs_order: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+    let mut refs_index: BTreeMap<String, usize> = BTreeMap::new();
+
+    while pos + 4 <= body.len() {
+        let len_str = std::str::from_utf8(&body[pos..pos + 4])
+            .map_err(|_| anyhow::anyhow!("info/refs 响应格式无效（非 UTF-8 长度头）"))?;
+        let len = usize::from_str_radix(len_str, 16)
+            .map_err(|_| anyhow::anyhow!("info/refs 响应格式无效（非 Git pkt-line）"))?;
+        if len <= 2 {
+            pos += 4;
+            continue;
+        }
+        if len < 4 || pos + len > body.len() {
+            anyhow::bail!("info/refs 响应截断或帧长度异常");
+        }
+        let payload = &body[pos + 4..pos + len];
+        pos += len;
+
+        let line_bytes = match payload.iter().position(|&b| b == 0) {
+            Some(idx) => &payload[..idx],
+            None => payload,
+        };
+        let line = std::str::from_utf8(line_bytes)
+            .unwrap_or("")
+            .trim_end_matches(&['\r', '\n'][..]);
+
+        if line == "# service=git-upload-pack" {
+            saw_git_data = true;
+            continue;
+        }
+        if let Some((oid, ref_name)) = line.split_once(' ') {
+            if (oid.len() == 40 || oid.len() == 64)
+                && oid.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                saw_git_data = true;
+                if let Some(raw_tag) = ref_name.strip_prefix("refs/tags/") {
+                    if let Some(tag) = raw_tag.strip_suffix("^{}") {
+                        if !tag.is_empty() {
+                            let idx = match refs_index.get(tag) {
+                                Some(&idx) => idx,
+                                None => {
+                                    let idx = refs_order.len();
+                                    refs_order.push((tag.to_string(), None, None));
+                                    refs_index.insert(tag.to_string(), idx);
+                                    idx
+                                }
+                            };
+                            refs_order[idx].2 = Some(oid.to_ascii_lowercase());
+                        }
+                    } else if !raw_tag.is_empty() {
+                        let idx = match refs_index.get(raw_tag) {
+                            Some(&idx) => idx,
+                            None => {
+                                let idx = refs_order.len();
+                                refs_order.push((raw_tag.to_string(), None, None));
+                                refs_index.insert(raw_tag.to_string(), idx);
+                                idx
+                            }
+                        };
+                        refs_order[idx].1 = Some(oid.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
+
+    if !saw_git_data {
+        anyhow::bail!("info/refs 响应未包含有效的 Git 引用数据");
+    }
+    let entries = refs_order
+        .into_iter()
+        .filter_map(|(tag, oid, peeled)| {
+            let commit_oid = peeled.or_else(|| oid.clone());
+            oid.as_ref()?;
+            Some(RemoteTagRef { tag, oid, commit_oid })
+        })
+        .collect();
+    Ok(entries)
+}
+
+/// 解析 Git Smart HTTP `info/refs?service=git-upload-pack` 响应中的全部 Tag 名。
+///
+/// 按 Git pkt-line 帧格式解析，自动拒绝 HTML 错误页或截断响应，并跳过附注标签解引用项（`^{}`）。
+#[cfg(test)]
+pub(crate) fn parse_git_info_refs_tags(body: &[u8]) -> anyhow::Result<Vec<String>> {
+    Ok(parse_git_info_refs_entries(body)?
+        .into_iter()
+        .map(|entry| entry.tag)
+        .collect())
+}
+
+/// 解析 GitHub REST API `/repos/<owner>/<repo>/tags` 返回的 Tag 列表与提交 SHA。
+fn parse_github_tags_api_entries(body: &str) -> anyhow::Result<Vec<RemoteTagRef>> {
+    let arr = serde_json::from_str::<serde_json::Value>(body)
+        .map_err(|e| anyhow::anyhow!("GitHub Tags API 响应 JSON 无效：{e}"))?
+        .as_array()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("GitHub Tags API 响应不是数组（可能被限流或拦截）"))?;
+    let mut entries = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                let commit_oid = item
+                    .get("commit")
+                    .and_then(|c| c.get("sha"))
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                entries.push(RemoteTagRef {
+                    tag: trimmed.to_string(),
+                    oid: None,
+                    commit_oid,
+                });
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// 解析 GitHub REST API `/repos/<owner>/<repo>/tags` 返回的 Tag 列表。
+#[cfg(test)]
+pub(crate) fn parse_github_tags_api(body: &str) -> anyhow::Result<Vec<String>> {
+    Ok(parse_github_tags_api_entries(body)?
+        .into_iter()
+        .map(|entry| entry.tag)
+        .collect())
+}
+
+/// 解析 jsDelivr Data API `/v1/packages/gh/<owner>/<repo>` 返回的版本列表。
+///
+/// jsDelivr 会把 GitHub 上的 `v1.0.22` 标签归一化为 `"1.0.22"`，这里按本仓库 `v<version>`
+/// 标签约定为纯数字起头的版本补回 `v` 前缀（非数字起头的如 `shell-v1.0.3` 保持原样供后续过滤）。
+pub(crate) fn parse_jsdelivr_tags_api(body: &str) -> anyhow::Result<Vec<String>> {
+    let root = serde_json::from_str::<serde_json::Value>(body)
+        .map_err(|e| anyhow::anyhow!("jsDelivr API 响应 JSON 无效：{e}"))?;
+    let versions = root
+        .get("versions")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow::anyhow!("jsDelivr API 响应缺少 versions 数组"))?;
+    let mut tags = Vec::with_capacity(versions.len());
+    for item in versions {
+        if let Some(ver) = item.get("version").and_then(|v| v.as_str()) {
+            let trimmed = ver.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                tags.push(format!("v{trimmed}"));
+            } else {
+                tags.push(trimmed.to_string());
+            }
+        }
+    }
+    Ok(tags)
+}
+
+#[derive(Clone, Copy)]
+enum TagSourceKind {
+    GitInfoRefs,
+    GitHubApi,
+    JsDelivrApi,
+}
+
+struct TagSource {
+    kind: TagSourceKind,
+    url: String,
+}
+
+/// 构造远端 Tag 列表候选源（优先级：Git Smart HTTP 直连与镜像 → GitHub API → jsDelivr CDN）。
+fn tag_list_sources() -> Vec<TagSource> {
+    let mut sources: Vec<TagSource> = config::git_info_refs_urls()
+        .into_iter()
+        .map(|url| TagSource { kind: TagSourceKind::GitInfoRefs, url })
+        .collect();
+    if let Some(url) = config::github_tags_api_url() {
+        sources.push(TagSource { kind: TagSourceKind::GitHubApi, url });
+    }
+    if let Some(url) = config::jsdelivr_tags_api_url() {
+        sources.push(TagSource { kind: TagSourceKind::JsDelivrApi, url });
+    }
+    sources
+}
+
+struct FetchedRemoteTags {
+    entries: Vec<RemoteTagRef>,
+    /// 若通过 `GitInfoRefs` 获取成功，记录其 URL 以便优先同源请求 `git-upload-pack`
+    info_refs_url: Option<String>,
+}
+
+/// 从多个候选源按顺序获取远端原始 Tag 列表，返回第一个成功源的结果。
+fn fetch_remote_tags(log: &dyn Fn(&str)) -> anyhow::Result<FetchedRemoteTags> {
+    let sources = tag_list_sources();
+    let total = sources.len();
+    let mut errors: Vec<String> = Vec::with_capacity(total);
+    for (idx, source) in sources.iter().enumerate() {
+        let n = idx + 1;
+        log(&format!("获取版本标签（源 {n}/{total}）：{}", source.url));
+        let res = match source.kind {
+            TagSourceKind::GitInfoRefs => fetch_bytes(&source.url, None)
+                .and_then(|b| parse_git_info_refs_entries(&b))
+                .map(|entries| FetchedRemoteTags {
+                    entries,
+                    info_refs_url: Some(source.url.clone()),
+                }),
+            TagSourceKind::GitHubApi => fetch_text(&source.url, Some("application/vnd.github+json"))
+                .and_then(|t| parse_github_tags_api_entries(&t))
+                .map(|entries| FetchedRemoteTags {
+                    entries,
+                    info_refs_url: None,
+                }),
+            TagSourceKind::JsDelivrApi => {
+                fetch_text(&source.url, Some("application/json"))
+                    .and_then(|t| parse_jsdelivr_tags_api(&t))
+                    .map(|tags| FetchedRemoteTags {
+                        entries: tags
+                            .into_iter()
+                            .map(|tag| RemoteTagRef { tag, oid: None, commit_oid: None })
+                            .collect(),
+                        info_refs_url: None,
+                    })
+            }
+        };
+        match res {
+            Ok(fetched) => return Ok(fetched),
+            Err(err) => {
+                if n < total {
+                    log(&format!("源 {n}/{total} 失败（{err}），尝试下一个源..."));
+                } else {
+                    log(&format!("源 {n}/{total} 失败（{err}）。"));
+                }
+                errors.push(format!("[{n}/{total}] {}：{err}", source.url));
+            }
+        }
+    }
+    anyhow::bail!("所有 {total} 个标签源均失败：\n{}", errors.join("\n"))
+}
+
+/// 获取远端最新的业务版本 Tag（供首次初始化与默认升级使用）。
+pub(crate) fn resolve_latest_business_tag(
+    log: &dyn Fn(&str),
+) -> anyhow::Result<Option<VersionTag>> {
+    let fetched = fetch_remote_tags(log)?;
+    let raw: Vec<String> = fetched.entries.into_iter().map(|e| e.tag).collect();
+    let tags = filter_and_sort_business_tags(raw, None);
+    Ok(tags.into_iter().next())
+}
+
+// ---------------------------------------------------------------------------
+// Tag 描述解析：Git Smart HTTP pack + GitHub Commits API 兜底
+// ---------------------------------------------------------------------------
+
+/// 清洗并提取单行 Tag/提交描述，去掉重复的前导 `<tag>:` / `<version>:` 前缀。
+pub(crate) fn normalize_tag_description(tag: &str, raw_message: &str) -> Option<String> {
+    let first_line = raw_message
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("-----BEGIN PGP SIGNATURE-----"))?;
+
+    let trimmed_tag = tag.trim();
+    let version = trimmed_tag
+        .strip_prefix('v')
+        .or_else(|| trimmed_tag.strip_prefix('V'))
+        .unwrap_or(trimmed_tag);
+
+    let mut body = first_line;
+    let lower_line = first_line.to_ascii_lowercase();
+    for prefix in [trimmed_tag, version] {
+        if prefix.is_empty() {
+            continue;
+        }
+        let lower_prefix = prefix.to_ascii_lowercase();
+        if lower_line.starts_with(&lower_prefix) {
+            let rest = &first_line[prefix.len()..];
+            let valid_boundary = rest.is_empty()
+                || rest.starts_with(':')
+                || rest.starts_with('：')
+                || rest.starts_with('-')
+                || rest.chars().next().is_some_and(char::is_whitespace);
+            if valid_boundary {
+                body = rest.trim_start_matches(|c: char| {
+                    c == ':' || c == '：' || c == '-' || c.is_whitespace()
+                });
+                break;
+            }
+        }
+    }
+
+    let cleaned = body.trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+fn encode_pkt_line(payload: &str) -> Vec<u8> {
+    let total = payload.len() + 4;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(format!("{total:04x}").as_bytes());
+    out.extend_from_slice(payload.as_bytes());
+    out
+}
+
+/// 构造 `git-upload-pack` 请求体：仅拉取目标 Tag 与其提交对象（`filter tree:0` + `deepen 1`）。
+fn build_upload_pack_tag_request(oids: &[String]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (idx, oid) in oids.iter().enumerate() {
+        if idx == 0 {
+            body.extend_from_slice(&encode_pkt_line(&format!("want {oid} no-progress filter\n")));
+        } else {
+            body.extend_from_slice(&encode_pkt_line(&format!("want {oid}\n")));
+        }
+    }
+    body.extend_from_slice(&encode_pkt_line("filter tree:0\n"));
+    body.extend_from_slice(&encode_pkt_line("deepen 1\n"));
+    body.extend_from_slice(b"0000");
+    body.extend_from_slice(&encode_pkt_line("done\n"));
+    body
+}
+
+/// 最小 SHA-1 实现（RFC 3174），仅用于计算 Git `commit` 对象 OID 以匹配轻量级标签。
+fn git_object_sha1_hex(kind: &str, data: &[u8]) -> String {
+    let header = format!("{kind} {}\0", data.len());
+    let total_len = (header.len() + data.len()) as u64;
+    let mut msg = Vec::with_capacity(header.len() + data.len() + 72);
+    msg.extend_from_slice(header.as_bytes());
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&(total_len * 8).to_be_bytes());
+
+    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for (idx, word) in chunk.chunks_exact(4).enumerate() {
+            w[idx] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    format!("{:08x}{:08x}{:08x}{:08x}{:08x}", h[0], h[1], h[2], h[3], h[4])
+}
+
+pub(crate) struct ParsedPackObjects {
+    /// `tag_name -> (target_commit_oid, raw_tag_message)`
+    tag_objects: BTreeMap<String, (Option<String>, String)>,
+    /// `commit_oid -> raw_commit_message`
+    commit_messages: BTreeMap<String, String>,
+}
+
+fn locate_pack_offset(body: &[u8]) -> anyhow::Result<usize> {
+    let mut pos = 0usize;
+    while pos + 4 <= body.len() {
+        if &body[pos..pos + 4] == b"PACK" {
+            return Ok(pos);
+        }
+        let Ok(len_str) = std::str::from_utf8(&body[pos..pos + 4]) else {
+            anyhow::bail!("git-upload-pack 响应格式无效（未找到 PACK 头）");
+        };
+        let Ok(len) = usize::from_str_radix(len_str, 16) else {
+            anyhow::bail!("git-upload-pack 响应格式无效（非 Git pkt-line 或 PACK）");
+        };
+        if len <= 2 {
+            pos += 4;
+            continue;
+        }
+        if len < 4 || pos + len > body.len() {
+            anyhow::bail!("git-upload-pack 响应截断或帧长度异常");
+        }
+        pos += len;
+    }
+    anyhow::bail!("git-upload-pack 响应未包含 PACK 数据");
+}
+
+fn inflate_pack_entry(input: &[u8]) -> anyhow::Result<(Vec<u8>, usize)> {
+    const MAX_OBJECT_BYTES: usize = 4 * 1024 * 1024;
+    let mut decomp = flate2::Decompress::new(true);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let before_in = decomp.total_in() as usize;
+        if before_in > input.len() {
+            anyhow::bail!("PACK 对象输入越界");
+        }
+        let status = decomp
+            .decompress(&input[before_in..], &mut buf, flate2::FlushDecompress::None)
+            .map_err(|e| anyhow::anyhow!("PACK 对象解压失败：{e}"))?;
+        let produced = decomp.total_out() as usize - out.len();
+        if out.len() + produced > MAX_OBJECT_BYTES {
+            anyhow::bail!("PACK 对象体积超过上限");
+        }
+        out.extend_from_slice(&buf[..produced]);
+        match status {
+            flate2::Status::StreamEnd => return Ok((out, decomp.total_in() as usize)),
+            flate2::Status::Ok | flate2::Status::BufError => {
+                if decomp.total_in() as usize == before_in && produced == 0 {
+                    anyhow::bail!("PACK 对象解压提前结束或数据截断");
+                }
+            }
+        }
+    }
+}
+
+/// 解析 `git-upload-pack` 返回的 PACK 流，提取附注标签说明与提交说明。
+pub(crate) fn parse_pack_tag_descriptions(body: &[u8]) -> anyhow::Result<ParsedPackObjects> {
+    let pack_start = locate_pack_offset(body)?;
+    let pack = &body[pack_start..];
+    if pack.len() < 12 || &pack[..4] != b"PACK" {
+        anyhow::bail!("PACK 头部不完整");
+    }
+    let version = u32::from_be_bytes([pack[4], pack[5], pack[6], pack[7]]);
+    if version != 2 && version != 3 {
+        anyhow::bail!("不支持的 PACK 版本：{version}");
+    }
+    let count = u32::from_be_bytes([pack[8], pack[9], pack[10], pack[11]]) as usize;
+    let mut pos = 12usize;
+    let mut tag_objects = BTreeMap::new();
+    let mut commit_messages = BTreeMap::new();
+
+    for _ in 0..count {
+        if pos >= pack.len() {
+            anyhow::bail!("PACK 对象数量与实际数据不符（提前结束）");
+        }
+        let mut byte = pack[pos];
+        pos += 1;
+        let otype = (byte >> 4) & 7;
+        while (byte & 0x80) != 0 {
+            if pos >= pack.len() {
+                anyhow::bail!("PACK 对象头部截断");
+            }
+            byte = pack[pos];
+            pos += 1;
+        }
+        if otype == 6 {
+            // OBJ_OFS_DELTA：跳过变长负偏移
+            loop {
+                if pos >= pack.len() {
+                    anyhow::bail!("PACK OFS_DELTA 偏移截断");
+                }
+                let d = pack[pos];
+                pos += 1;
+                if (d & 0x80) == 0 {
+                    break;
+                }
+            }
+        } else if otype == 7 {
+            // OBJ_REF_DELTA：跳过 20 字节基对象 OID
+            if pos + 20 > pack.len() {
+                anyhow::bail!("PACK REF_DELTA 基对象截断");
+            }
+            pos += 20;
+        }
+
+        let (data, consumed) = inflate_pack_entry(&pack[pos..])?;
+        pos += consumed;
+
+        match otype {
+            4 => {
+                let text = String::from_utf8_lossy(&data);
+                let (header, message) = text.split_once("\n\n").unwrap_or((&text, ""));
+                let mut tag_name: Option<String> = None;
+                let mut target_oid: Option<String> = None;
+                for line in header.lines() {
+                    if let Some(name) = line.strip_prefix("tag ") {
+                        tag_name = Some(name.trim().to_string());
+                    } else if let Some(obj) = line.strip_prefix("object ") {
+                        target_oid = Some(obj.trim().to_ascii_lowercase());
+                    }
+                }
+                if let Some(name) = tag_name.filter(|n| !n.is_empty()) {
+                    tag_objects.insert(name, (target_oid, message.to_string()));
+                }
+            }
+            1 => {
+                let sha = git_object_sha1_hex("commit", &data);
+                let text = String::from_utf8_lossy(&data);
+                let message = text.split_once("\n\n").map(|(_, m)| m).unwrap_or("");
+                commit_messages.insert(sha, message.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ParsedPackObjects { tag_objects, commit_messages })
+}
+
+fn upload_pack_urls_preferring(info_refs_url: Option<&str>) -> Vec<String> {
+    let mut urls = Vec::new();
+    if let Some(refs_url) = info_refs_url {
+        if let Some(base) = refs_url.strip_suffix("/info/refs?service=git-upload-pack") {
+            urls.push(format!("{base}/git-upload-pack"));
+        }
+    }
+    for url in config::git_upload_pack_urls() {
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
+fn fetch_descriptions_via_upload_pack(
+    tags: &[VersionTag],
+    ref_map: &BTreeMap<String, &RemoteTagRef>,
+    info_refs_url: Option<&str>,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut wants: Vec<String> = Vec::new();
+    let mut seen_oids: BTreeSet<String> = BTreeSet::new();
+    for item in tags {
+        if let Some(entry) = ref_map.get(&item.tag) {
+            if let Some(oid) = &entry.oid {
+                if seen_oids.insert(oid.clone()) {
+                    wants.push(oid.clone());
+                }
+            }
+        }
+    }
+    if wants.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
+    let req_body = build_upload_pack_tag_request(&wants);
+    let urls = upload_pack_urls_preferring(info_refs_url);
+    let (_, parsed) = proc_util::try_urls(
+        &urls,
+        |url| {
+            let bytes = post_bytes(
+                url,
+                &req_body,
+                "application/x-git-upload-pack-request",
+                "application/x-git-upload-pack-result",
+            )?;
+            parse_pack_tag_descriptions(&bytes)
+        },
+        |_, _, _| {},
+        |_, _, _, _| {},
+    )?;
+
+    let mut descriptions = BTreeMap::new();
+    for item in tags {
+        let mut desc: Option<String> = None;
+        let mut target_commit = ref_map
+            .get(&item.tag)
+            .and_then(|e| e.commit_oid.clone());
+
+        if let Some((tag_target, raw_msg)) = parsed.tag_objects.get(&item.tag) {
+            desc = normalize_tag_description(&item.tag, raw_msg);
+            if target_commit.is_none() {
+                target_commit = tag_target.clone();
+            }
+        }
+        if desc.is_none() {
+            if let Some(commit_sha) = &target_commit {
+                if let Some(raw_commit_msg) = parsed.commit_messages.get(commit_sha) {
+                    desc = normalize_tag_description(&item.tag, raw_commit_msg);
+                }
+            }
+        }
+        if let Some(text) = desc {
+            descriptions.insert(item.tag.clone(), text);
+        }
+    }
+    Ok(descriptions)
+}
+
+fn parse_github_commits_api(body: &str) -> anyhow::Result<BTreeMap<String, String>> {
+    let arr = serde_json::from_str::<serde_json::Value>(body)
+        .map_err(|e| anyhow::anyhow!("GitHub Commits API 响应 JSON 无效：{e}"))?
+        .as_array()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("GitHub Commits API 响应不是数组"))?;
+    let mut map = BTreeMap::new();
+    for item in arr {
+        let sha = item
+            .get("sha")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase());
+        let message = item
+            .get("commit")
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.as_str());
+        if let (Some(sha), Some(msg)) = (sha, message) {
+            if !sha.is_empty() {
+                map.insert(sha, msg.to_string());
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn enrich_tag_descriptions(
+    tags: &mut [VersionTag],
+    entries: &[RemoteTagRef],
+    info_refs_url: Option<&str>,
+    log: &dyn Fn(&str),
+) {
+    if tags.is_empty() {
+        return;
+    }
+    let ref_map: BTreeMap<String, &RemoteTagRef> =
+        entries.iter().map(|e| (e.tag.clone(), e)).collect();
+
+    let has_git_oids = tags
+        .iter()
+        .any(|t| ref_map.get(&t.tag).and_then(|e| e.oid.as_ref()).is_some());
+    if has_git_oids {
+        match fetch_descriptions_via_upload_pack(tags, &ref_map, info_refs_url) {
+            Ok(descs) => {
+                for item in tags.iter_mut() {
+                    if let Some(d) = descs.get(&item.tag) {
+                        item.description = Some(d.clone());
+                    }
+                }
+            }
+            Err(err) => {
+                log(&format!("获取 Tag 说明失败（不影响版本切换）：{err}"));
+            }
+        }
+    }
+
+    let needs_commit_fallback = tags.iter().any(|t| {
+        t.description.is_none()
+            && ref_map
+                .get(&t.tag)
+                .and_then(|e| e.commit_oid.as_ref())
+                .is_some()
+    });
+    if needs_commit_fallback {
+        if let Some(url) = config::github_commits_api_url() {
+            match fetch_text(&url, Some("application/vnd.github+json"))
+                .and_then(|body| parse_github_commits_api(&body))
+            {
+                Ok(commits) => {
+                    for item in tags.iter_mut() {
+                        if item.description.is_some() {
+                            continue;
+                        }
+                        if let Some(sha) = ref_map
+                            .get(&item.tag)
+                            .and_then(|e| e.commit_oid.as_ref())
+                        {
+                            if let Some(msg) = commits.get(sha) {
+                                item.description = normalize_tag_description(&item.tag, msg);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    log(&format!("通过 GitHub 提交列表补充 Tag 说明失败（不影响版本切换）：{err}"));
+                }
+            }
+        }
+    }
+}
 // ---------------------------------------------------------------------------
 // 受保护路径（D2：分量归一化 + 大小写折叠）
 // ---------------------------------------------------------------------------
@@ -588,6 +1473,7 @@ fn prepare_plans(
     app: &AppHandle,
     target: &Path,
     files: &[(PathBuf, String)],
+    target_tag: &str,
     zip_url: &str,
 ) -> anyhow::Result<(Vec<CopyPlan>, PathBuf)> {
     let data_dir = app
@@ -623,6 +1509,7 @@ fn prepare_plans(
 
     let manifest = serde_json::json!({
         "timestamp": chrono::Local::now().to_rfc3339(),
+        "targetTag": target_tag,
         "zipUrl": zip_url,
         "overwrittenFiles": backed_up,
     });
@@ -726,39 +1613,65 @@ fn check_update_blocking(app: &AppHandle) -> anyhow::Result<UpdateInfo> {
             has_update: false,
             local_version: "未初始化".to_string(),
             remote_version: None,
+            latest_tag: None,
+            available_tags: Vec::new(),
             message: Some("业务代码尚未初始化完成，暂时无法检查更新。".to_string()),
         });
     }
     let local = read_local_version(&dir);
-    let urls = config::raw_package_json_urls();
-    let (_, remote) = proc_util::try_urls(
-        &urls,
-        |url| {
-            let body = fetch_text(url)?;
-            parse_package_version(&body)
-        },
-        |idx, total, url| {
-            emit_log(app, &format!("检查更新（源 {idx}/{total}）：{url}"));
-        },
-        |idx, total, _url, err| {
-            if idx < total {
-                emit_log(app, &format!("源 {idx}/{total} 失败（{err}），尝试下一个源..."));
-            } else {
-                emit_log(app, &format!("源 {idx}/{total} 失败（{err}）。"));
-            }
-        },
-    )?;
-    let has_update = compare_versions(&remote, &local) == Ordering::Greater;
+    let fetched = fetch_remote_tags(&|line| emit_log(app, line))?;
+    let raw_tags: Vec<String> = fetched.entries.iter().map(|e| e.tag.clone()).collect();
+    let mut available_tags = filter_and_sort_business_tags(raw_tags, Some(&local));
+    enrich_tag_descriptions(
+        &mut available_tags,
+        &fetched.entries,
+        fetched.info_refs_url.as_deref(),
+        &|line| emit_log(app, line),
+    );
+    let Some(latest) = available_tags.first().cloned() else {
+        emit_log(app, "远端仓库暂无可用的业务版本标签。");
+        return Ok(UpdateInfo {
+            has_update: false,
+            local_version: local,
+            remote_version: None,
+            latest_tag: None,
+            available_tags: Vec::new(),
+            message: Some("远端仓库暂无可用的版本标签。".to_string()),
+        });
+    };
+    let has_update = compare_versions(&latest.version, &local) == Ordering::Greater;
+    emit_log(
+        app,
+        &format!(
+            "已获取 {} 个业务版本标签，最新：{}，本地：{}。",
+            available_tags.len(),
+            latest.tag,
+            local
+        ),
+    );
     Ok(UpdateInfo {
         has_update,
         local_version: local,
-        remote_version: Some(remote),
+        remote_version: Some(latest.version),
+        latest_tag: Some(latest.tag),
+        available_tags,
         message: None,
     })
 }
 
 /// 执行更新的阻塞实现。
-fn perform_update_blocking(app: &AppHandle) -> anyhow::Result<()> {
+///
+/// - `target_tag = Some(tag)`：切换到指定的 Git Tag（支持升级、回退或重装）；
+/// - `target_tag = None`：自动查询远端最新的业务版本 Tag 并更新。
+fn perform_update_blocking(
+    app: &AppHandle,
+    target_tag: Option<String>,
+) -> anyhow::Result<UpdateResult> {
+    if bootstrap::is_running(app) {
+        anyhow::bail!("初始化流程正在进行中，请等待完成后再执行更新。");
+    }
+    let _guard = UpdateGuard::acquire()?;
+
     let dir = config::ensure_business_dir(app)?;
     if !config::business_ready(&dir) {
         anyhow::bail!("业务代码尚未初始化完成，请先等待初始化或点击「重试」。");
@@ -767,11 +1680,30 @@ fn perform_update_blocking(app: &AppHandle) -> anyhow::Result<()> {
         anyhow::bail!("业务目录无效（缺少 package.json）：{}", dir.display());
     }
 
+    // 解析目标版本 Tag
+    let explicit_tag = target_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolved_tag = match explicit_tag {
+        Some(tag) => {
+            let validated = validate_tag_name(tag).map_err(anyhow::Error::msg)?;
+            emit_log(app, &format!("目标版本标签（用户指定）：{validated}"));
+            validated
+        }
+        None => {
+            let latest = resolve_latest_business_tag(&|line| emit_log(app, line))?
+                .ok_or_else(|| anyhow::anyhow!("远端仓库暂无可用的版本标签，无法更新。"))?;
+            emit_log(app, &format!("目标版本标签（最新）：{}", latest.tag));
+            latest.tag
+        }
+    };
+
     // 0. 清理上次更新被中断（copy → rename 之间被杀）残留的临时文件
     cleanup_stale_temp_files(app, &dir);
 
     // 1. 下载 zip（NamedTempFile：文件名不可预测，drop 时自动清理）
-    let zip_urls = config::archive_zip_urls();
+    let zip_urls = config::tag_archive_zip_urls(&resolved_tag);
     let tmp_zip = tempfile::Builder::new()
         .prefix("auto-console-update-")
         .suffix(".zip")
@@ -781,13 +1713,27 @@ fn perform_update_blocking(app: &AppHandle) -> anyhow::Result<()> {
         &zip_urls,
         |url| {
             proc_util::download_file(url, tmp_zip.path(), &|done, total| {
-                let pct = if total > 0 { done.saturating_mul(100) / total } else { 0 };
-                emit_log(app, &format!("下载进度 {pct}%"));
+                if total > 0 {
+                    let pct = done.saturating_mul(100) / total;
+                    emit_log(
+                        app,
+                        &format!(
+                            "下载进度 {pct}%（{} / {}）",
+                            config::format_size(done),
+                            config::format_size(total)
+                        ),
+                    );
+                } else {
+                    emit_log(app, &format!("已下载 {} ...", config::format_size(done)));
+                }
             })?;
             proc_util::validate_zip_file(tmp_zip.path())
         },
         |idx, total, url| {
-            emit_log(app, &format!("开始下载更新包（源 {idx}/{total}）：{url}"));
+            emit_log(
+                app,
+                &format!("开始下载版本 {resolved_tag}（源 {idx}/{total}）：{url}"),
+            );
         },
         |idx, total, _url, err| {
             if idx < total {
@@ -806,6 +1752,14 @@ fn perform_update_blocking(app: &AppHandle) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("创建临时目录失败：{e}"))?;
     extract_archive(tmp_zip.path(), tmp_dir.path(), &|line| emit_log(app, line))?;
 
+    // 完整性校验：目标版本必须包含业务入口与 package.json，避免空包/错误 Tag 破坏现网目录
+    if !config::business_ready(tmp_dir.path()) || !tmp_dir.path().join("package.json").is_file() {
+        anyhow::bail!(
+            "版本 {resolved_tag} 的代码包不完整（缺少 {} 或 package.json），已中止更新。",
+            config::ENTRY_FILE
+        );
+    }
+
     // 3. 收集待覆盖文件
     let mut files: Vec<(PathBuf, String)> = Vec::new();
     collect_files(tmp_dir.path(), "", &mut files);
@@ -821,7 +1775,7 @@ fn perform_update_blocking(app: &AppHandle) -> anyhow::Result<()> {
     );
 
     // 4. 备份将被覆盖的现存文件 + 生成覆盖计划
-    let (plans, backup_dir) = prepare_plans(app, &dir, &files, &zip_url)?;
+    let (plans, backup_dir) = prepare_plans(app, &dir, &files, &resolved_tag, &zip_url)?;
 
     // 5. 覆盖前检测依赖清单是否变化
     let mut deps_changed = false;
@@ -869,6 +1823,7 @@ fn perform_update_blocking(app: &AppHandle) -> anyhow::Result<()> {
         proc_util::install_dependencies_blocking(app, &dir).map_err(|e| {
             anyhow::anyhow!("文件已更新，但依赖安装失败：{e:#}。请点击「重启服务」重试。")
         })?;
+        bootstrap::record_deps_fingerprint(app, &dir);
     } else {
         emit_log(app, "依赖清单无变化，跳过依赖安装。");
     }
@@ -878,8 +1833,25 @@ fn perform_update_blocking(app: &AppHandle) -> anyhow::Result<()> {
         emit_log(app, "重启服务以应用更新 ...");
         bootstrap::restart_service_blocking(app)?;
     }
-    emit_log(app, "更新完成。");
-    Ok(())
+    let local_version = read_local_version(&dir);
+    emit_log(
+        app,
+        &format!("已切换至版本 {resolved_tag}（本地版本：{local_version}）。"),
+    );
+    Ok(UpdateResult {
+        tag: resolved_tag,
+        local_version,
+    })
+}
+
+/// Tauri 命令：读取当前本地已安装的业务版本号（未初始化时返回 `None`）。
+#[tauri::command]
+pub fn business_version(app: AppHandle) -> Option<String> {
+    let dir = config::business_dir(&app).ok()?;
+    if !config::business_ready(&dir) {
+        return None;
+    }
+    Some(read_local_version(&dir))
 }
 
 /// Tauri 命令：检查更新。
@@ -891,10 +1863,13 @@ pub async fn check_update(app: AppHandle) -> Result<UpdateInfo, String> {
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Tauri 命令：执行更新。
+/// Tauri 命令：执行更新（传入 `tag` 时切换到指定 Tag，省略时更新到最新 Tag）。
 #[tauri::command]
-pub async fn perform_update(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || perform_update_blocking(&app))
+pub async fn perform_update(
+    app: AppHandle,
+    tag: Option<String>,
+) -> Result<UpdateResult, String> {
+    tauri::async_runtime::spawn_blocking(move || perform_update_blocking(&app, tag))
         .await
         .map_err(|e| format!("内部错误：{e}"))?
         .map_err(|e| format!("{e:#}"))
@@ -1633,12 +2608,13 @@ mod tests {
     }
 
     #[test]
-    fn url_helpers_point_at_fixed_branch() {
+    fn url_helpers_point_at_fixed_branch_and_tags() {
         // URL 构造已收敛到 config（零配置常量），这里只锁定「与常量一致」
-        assert!(config::raw_package_json_url().ends_with("/main/package.json"));
         assert!(config::archive_zip_url().ends_with("/main.zip"));
-        assert!(config::raw_package_json_urls().len() > 1);
         assert!(config::archive_zip_urls().len() > 1);
+        assert!(config::tag_archive_zip_url("v1.0.22").ends_with("/archive/refs/tags/v1.0.22.zip"));
+        assert!(config::tag_archive_zip_urls("v1.0.22").len() > 1);
+        assert!(config::git_info_refs_urls().len() > 1);
     }
 
     #[test]
@@ -1649,5 +2625,311 @@ mod tests {
         );
         assert!(parse_package_version("<!DOCTYPE html><html>blocked</html>").is_err());
         assert!(parse_package_version(r#"{"name":"auto"}"#).is_err());
+    }
+
+    fn pkt_line(payload: &str) -> Vec<u8> {
+        let total = payload.len() + 4;
+        format!("{total:04x}{payload}").into_bytes()
+    }
+
+    #[test]
+    fn parse_git_info_refs_extracts_tags_and_skips_peeled_entries() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&pkt_line("# service=git-upload-pack\n"));
+        body.extend_from_slice(b"0000");
+        body.extend_from_slice(&pkt_line(
+            "120622dd560a5eeb9038a9ad076367bc628c6621 HEAD\0multi_ack thin-pack\n",
+        ));
+        body.extend_from_slice(&pkt_line(
+            "120622dd560a5eeb9038a9ad076367bc628c6621 refs/heads/main\n",
+        ));
+        body.extend_from_slice(&pkt_line(
+            "0e70d6e292b039130053befdedf5fc39ae5a4f96 refs/tags/shell-v1.0.0\n",
+        ));
+        body.extend_from_slice(&pkt_line(
+            "b030a41e73f76341730db8a85232e4f9627635ac refs/tags/shell-v1.0.0^{}\n",
+        ));
+        body.extend_from_slice(&pkt_line(
+            "f63434eca80973015da22393ae3432c3e77b8dc1 refs/tags/v1.0.22\n",
+        ));
+        body.extend_from_slice(&pkt_line(
+            "120622dd560a5eeb9038a9ad076367bc628c6621 refs/tags/v1.0.22^{}\n",
+        ));
+        body.extend_from_slice(&pkt_line(
+            "6a9c131a6f73277a56959fcf72ef8d8daa0af70c refs/tags/v1.0.21\n",
+        ));
+        body.extend_from_slice(b"0000");
+
+        let tags = parse_git_info_refs_tags(&body).expect("应成功解析 info/refs");
+        assert_eq!(tags, vec!["shell-v1.0.0", "v1.0.22", "v1.0.21"]);
+    }
+
+    #[test]
+    fn parse_git_info_refs_rejects_html_and_truncated_payloads() {
+        assert!(parse_git_info_refs_tags(b"<!DOCTYPE html><html>502</html>").is_err());
+        assert!(parse_git_info_refs_tags(b"").is_err());
+        assert!(parse_git_info_refs_tags(b"0000").is_err());
+        assert!(parse_git_info_refs_tags(b"00ff# service=git-upload-pack\n").is_err());
+    }
+
+    #[test]
+    fn parse_github_tags_api_validates_array_and_extracts_names() {
+        let body = r#"[{"name":"v1.0.22"},{"name":"shell-v1.0.3"},{"name":"v1.0.21"}]"#;
+        assert_eq!(
+            parse_github_tags_api(body).expect("应解析 GitHub Tags 数组"),
+            vec!["v1.0.22", "shell-v1.0.3", "v1.0.21"]
+        );
+        assert!(
+            parse_github_tags_api(r#"{"message":"API rate limit exceeded"}"#).is_err(),
+            "限流错误对象必须被拒绝"
+        );
+        assert!(parse_github_tags_api("<html>error</html>").is_err());
+    }
+
+    #[test]
+    fn parse_jsdelivr_tags_api_restores_v_prefix_for_numeric_versions() {
+        let body = r#"{"versions":[{"version":"1.0.22"},{"version":"1.0.9"},{"version":"shell-v1.0.3"}]}"#;
+        assert_eq!(
+            parse_jsdelivr_tags_api(body).expect("应解析 jsDelivr 版本列表"),
+            vec!["v1.0.22", "v1.0.9", "shell-v1.0.3"]
+        );
+        assert!(parse_jsdelivr_tags_api(r#"{"error":"not found"}"#).is_err());
+    }
+
+    #[test]
+    fn validate_tag_name_blocks_injection_and_traversal() {
+        for ok in ["v1.0.22", "v2.0.0-rc.1", "v1.0.0+build.1", "1.2.3", "v1.0_hotfix"] {
+            assert_eq!(validate_tag_name(ok), Ok(ok.to_string()), "合法标签不应被拒：{ok}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "../heads/main",
+            "v1..2",
+            "v1.0.0/extra",
+            r"v1.0.0\extra",
+            "v1.0.0?foo=1",
+            "v1.0.0#frag",
+            "v1.0.0&x=1",
+            "v1.0.0%2fmain",
+            "v1.0.0 space",
+            ".hidden",
+            "-flag",
+            "v1.0.0.",
+        ] {
+            assert!(validate_tag_name(bad).is_err(), "非法标签必须被拒绝：{bad:?}");
+        }
+    }
+
+    #[test]
+    fn filter_and_sort_business_tags_excludes_shell_and_sorts_semver_desc() {
+        let raw = vec![
+            "shell-v1.0.3".to_string(),
+            "shell-v1.0.3-a1b2c3d".to_string(),
+            "2026-12-25".to_string(),
+            "backup-1.0.0".to_string(),
+            "v1.0.2".to_string(),
+            "v1.0.10".to_string(),
+            "v1.0.9".to_string(),
+            "v1.0.10".to_string(), // 重复项
+            "v1.0.0-rc.1".to_string(),
+            "v1.0.0".to_string(),
+        ];
+        let sorted = filter_and_sort_business_tags(raw, Some("1.0.9"));
+        let names: Vec<&str> = sorted.iter().map(|t| t.tag.as_str()).collect();
+        assert_eq!(names, vec!["v1.0.10", "v1.0.9", "v1.0.2", "v1.0.0", "v1.0.0-rc.1"]);
+        assert_eq!(sorted[0].relation, Some(VersionRelation::Newer));
+        assert_eq!(sorted[1].relation, Some(VersionRelation::Current));
+        assert_eq!(sorted[2].relation, Some(VersionRelation::Older));
+        assert_eq!(sorted[3].relation, Some(VersionRelation::Older));
+        assert_eq!(sorted[4].relation, Some(VersionRelation::Older));
+
+        let unknown_local = filter_and_sort_business_tags(vec!["v1.0.22".to_string()], Some("未知"));
+        assert_eq!(unknown_local[0].relation, None);
+    }
+
+    #[test]
+    fn tag_archive_root_is_detected_and_stripped() {
+        let names = vec![
+            "auto-script-1.0.22/".to_string(),
+            "auto-script-1.0.22/package.json".to_string(),
+            "auto-script-1.0.22/web/server.js".to_string(),
+        ];
+        let root = detect_archive_root(&names);
+        assert_eq!(root.as_deref(), Some("auto-script-1.0.22"));
+        assert_eq!(
+            strip_archive_root("auto-script-1.0.22/web/server.js", "auto-script-1.0.22").as_deref(),
+            Some("web/server.js")
+        );
+    }
+
+    #[test]
+    fn update_types_serialize_as_camel_case_for_frontend() {
+        let info = UpdateInfo {
+            has_update: true,
+            local_version: "1.0.20".into(),
+            remote_version: Some("1.0.22".into()),
+            latest_tag: Some("v1.0.22".into()),
+            available_tags: vec![VersionTag {
+                tag: "v1.0.22".into(),
+                version: "1.0.22".into(),
+                relation: Some(VersionRelation::Newer),
+                description: Some("新增提交自动打标钩子并启用随推配置".into()),
+            }],
+            message: None,
+        };
+        let val: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&info).expect("序列化 UpdateInfo"))
+                .expect("解析 JSON");
+        assert_eq!(val["hasUpdate"], true);
+        assert_eq!(val["localVersion"], "1.0.20");
+        assert_eq!(val["remoteVersion"], "1.0.22");
+        assert_eq!(val["latestTag"], "v1.0.22");
+        assert_eq!(val["availableTags"][0]["tag"], "v1.0.22");
+        assert_eq!(val["availableTags"][0]["version"], "1.0.22");
+        assert_eq!(val["availableTags"][0]["relation"], "newer");
+        assert_eq!(
+            val["availableTags"][0]["description"],
+            "新增提交自动打标钩子并启用随推配置"
+        );
+
+        let res = UpdateResult {
+            tag: "v1.0.22".into(),
+            local_version: "1.0.22".into(),
+        };
+        let rval: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&res).expect("序列化 UpdateResult"))
+                .expect("解析 JSON");
+        assert_eq!(rval["tag"], "v1.0.22");
+        assert_eq!(rval["localVersion"], "1.0.22");
+    }
+
+    #[test]
+    fn normalize_tag_description_strips_redundant_version_prefix() {
+        assert_eq!(
+            normalize_tag_description(
+                "v1.0.22",
+                "v1.0.22: 新增提交自动打标钩子并启用随推配置\n\n补充说明",
+            )
+            .as_deref(),
+            Some("新增提交自动打标钩子并启用随推配置")
+        );
+        assert_eq!(
+            normalize_tag_description("v1.0.10", "1.0.10：Windows 子进程隐藏窗口").as_deref(),
+            Some("Windows 子进程隐藏窗口")
+        );
+        assert_eq!(
+            normalize_tag_description("v1.0.22", "v1.0.220: 不应误裁剪更长版本号").as_deref(),
+            Some("v1.0.220: 不应误裁剪更长版本号")
+        );
+        assert_eq!(normalize_tag_description("v1.0.22", "v1.0.22"), None);
+        assert_eq!(normalize_tag_description("v1.0.22", "   \n  "), None);
+    }
+
+    #[test]
+    fn parse_git_info_refs_entries_captures_tag_and_peeled_commit_oids() {
+        fn pkt(s: &str) -> Vec<u8> {
+            format!("{:04x}{s}", s.len() + 4).into_bytes()
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&pkt("# service=git-upload-pack\n"));
+        body.extend_from_slice(b"0000");
+        body.extend_from_slice(&pkt("1111111111111111111111111111111111111111 refs/tags/v1.0.22\n"));
+        body.extend_from_slice(&pkt("2222222222222222222222222222222222222222 refs/tags/v1.0.22^{}\n"));
+        body.extend_from_slice(&pkt("3333333333333333333333333333333333333333 refs/tags/v1.0.21\n"));
+        body.extend_from_slice(b"0000");
+
+        let entries = parse_git_info_refs_entries(&body).expect("应解析 OID 与解引用 OID");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].tag, "v1.0.22");
+        assert_eq!(
+            entries[0].oid.as_deref(),
+            Some("1111111111111111111111111111111111111111")
+        );
+        assert_eq!(
+            entries[0].commit_oid.as_deref(),
+            Some("2222222222222222222222222222222222222222")
+        );
+        assert_eq!(entries[1].tag, "v1.0.21");
+        assert_eq!(
+            entries[1].oid.as_deref(),
+            Some("3333333333333333333333333333333333333333")
+        );
+        assert_eq!(
+            entries[1].commit_oid.as_deref(),
+            Some("3333333333333333333333333333333333333333")
+        );
+    }
+
+    #[test]
+    fn parse_pack_tag_descriptions_extracts_annotated_tag_and_commit_messages() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+
+        fn pack_obj(otype: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut size = payload.len();
+            let mut first = ((otype & 7) << 4) | ((size & 0x0f) as u8);
+            size >>= 4;
+            if size > 0 {
+                first |= 0x80;
+            }
+            out.push(first);
+            while size > 0 {
+                let mut b = (size & 0x7f) as u8;
+                size >>= 7;
+                if size > 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+            }
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(payload).expect("压缩对象");
+            out.extend_from_slice(&enc.finish().expect("结束 zlib"));
+            out
+        }
+
+        let commit_data = b"tree 0000000000000000000000000000000000000000\nauthor a <a@b> 0 +0000\ncommitter a <a@b> 0 +0000\n\n\xE8\xBD\xBB\xE9\x87\x8F\xE6\xA0\x87\xE7\xAD\xBE\xE6\x8F\x90\xE4\xBA\xA4\xE8\xAF\xB4\xE6\x98\x8E\n";
+        let commit_sha = git_object_sha1_hex("commit", commit_data);
+        let tag_data = format!(
+            "object {commit_sha}\ntype commit\ntag v1.0.22\ntagger a <a@b> 0 +0000\n\nv1.0.22: 附注标签描述\n"
+        );
+
+        let mut body = Vec::new();
+        let nak = b"0008NAK\n";
+        body.extend_from_slice(nak);
+        body.extend_from_slice(b"PACK");
+        body.extend_from_slice(&2u32.to_be_bytes());
+        body.extend_from_slice(&2u32.to_be_bytes());
+        body.extend_from_slice(&pack_obj(1, commit_data));
+        body.extend_from_slice(&pack_obj(4, tag_data.as_bytes()));
+
+        let parsed = parse_pack_tag_descriptions(&body).expect("应解析 PACK 对象");
+        let (target, raw_tag) = parsed
+            .tag_objects
+            .get("v1.0.22")
+            .expect("应包含 v1.0.22 附注标签");
+        assert_eq!(target.as_deref(), Some(commit_sha.as_str()));
+        assert_eq!(
+            normalize_tag_description("v1.0.22", raw_tag).as_deref(),
+            Some("附注标签描述")
+        );
+        let raw_commit = parsed
+            .commit_messages
+            .get(&commit_sha)
+            .expect("应按 SHA 索引提交说明");
+        assert_eq!(
+            normalize_tag_description("v1.0.21", raw_commit).as_deref(),
+            Some("轻量标签提交说明")
+        );
+    }
+
+    #[test]
+    fn git_object_sha1_hex_matches_known_git_hash() {
+        // `git hash-object -t commit` 对空内容的标准 SHA-1
+        assert_eq!(
+            git_object_sha1_hex("blob", b""),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
     }
 }
