@@ -55,9 +55,10 @@
 - 根 `package.json` 的 `version` 是业务版本，也是桌面壳（`tauri2/`）判断「业务代码有没有更新」的**唯一依据**，每次 main 提交都要能反映变化。
 - `tauri2/package.json` 的 `version` 是桌面壳版本，决定 Release 标签 `shell-v<版本>` 与安装包版本。
 - `.githooks/pre-commit` 在 **main 分支每次提交前**自动递增业务 patch（`1.0.6 → 1.0.7`），并同步 `package-lock.json` 的根版本字段，随本次提交一起进入。其他分支、合并 / rebase / cherry-pick 过程中不递增，避免冲突。
+- `.githooks/post-commit` 在 **main 分支每次提交后**按刚提交的 `HEAD:package.json` 版本自动创建附注标签 `v<版本>`（版本号未变化或标签已存在时跳过，不覆盖历史标签；临时跳过可用 `SKIP_AUTO_TAG=1`）。配合 `git config push.followTags true`，`git push` 会自动把可达的新附注标签一并推送到远端。
 - 本次提交的暂存区包含 `tauri2/` 改动时，钩子**额外**递增壳版本，四处必须一致：`tauri2/package.json`、`tauri2/src-tauri/tauri.conf.json`、`tauri2/src-tauri/Cargo.toml`、`tauri2/src-tauri/Cargo.lock`。禁止只改其中一处，否则安装包版本与 Release 标签对不上。
 - 需要 major / minor 时先手动执行 `node .githooks/bump-version.mjs minor`（或 `major`）再提交；钩子检测到工作区版本与 HEAD 不同会跳过自动递增，不会叠加两次。`node .githooks/bump-version.mjs --shell` 强制连壳版本一起递增。
-- 钩子通过本地配置 `git config core.hooksPath .githooks` 启用，**新克隆仓库需执行一次**；临时跳过用 `git commit --no-verify`，但业务版本不会变，壳的「检查更新」会一直认为已是最新。
+- 钩子与自动推标通过本地配置 `git config core.hooksPath .githooks` 和 `git config push.followTags true` 启用，**新克隆仓库需执行一次**；临时跳过用 `git commit --no-verify`，但业务版本不会变，壳的「检查更新」会一直认为已是最新。
 
 ## 桌面壳与发版
 

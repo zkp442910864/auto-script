@@ -130,7 +130,7 @@ shipping-auto/       原有创建发货单脚本及 docs.md
 packing-auto/        原有装箱发货脚本及 docs.md
 login-auto/          独立登录与前置准备脚本，复用现有 Playwright 依赖
 tauri2/              Tauri 2 桌面壳及 docs.md
-.githooks/           提交时自动递增版本号（bump-version.mjs、pre-commit）
+.githooks/           提交时自动递增版本号并打标（bump-version.mjs、pre-commit、post-commit）
 .github/workflows/   CI：tauri2 变更即构建安装包并发布 Release
 AGENT.md             项目与代理开发说明
 ```

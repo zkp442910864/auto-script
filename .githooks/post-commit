@@ -1,0 +1,104 @@
+#!/bin/sh
+#
+# main 分支提交后自动按根 package.json 版本号打附注 tag（v<version>）
+#
+# 启用方式（每个克隆需执行一次，配置不进版本库）：
+#   git config core.hooksPath .githooks
+#   git config push.followTags true
+#
+# 行为：
+#   - 只在 main 分支生效，其他分支和 rebase 过程中跳过
+#   - 读取刚提交的 HEAD:package.json 中的 version，打附注标签 v<version>
+#   - 若本次提交未改变版本号（如 --no-verify 或普通合并提交）则跳过
+#   - 若同名标签已存在则提示并跳过，绝不覆盖历史标签
+#   - 配合 push.followTags=true，执行 git push 时会自动把本次新标签一起推到远端
+#   - 临时跳过：SKIP_AUTO_TAG=1 git commit ...
+#
+set -u
+
+[ "${SKIP_AUTO_TAG:-}" = "1" ] && exit 0
+
+branch=$(git symbolic-ref --short -q HEAD 2>/dev/null || echo "")
+[ "$branch" = "main" ] || exit 0
+
+gitdir=$(git rev-parse --git-dir 2>/dev/null) || exit 0
+if [ -d "$gitdir/rebase-merge" ] || [ -d "$gitdir/rebase-apply" ]; then
+  exit 0
+fi
+
+git cat-file -e HEAD:package.json 2>/dev/null || exit 0
+
+command -v node >/dev/null 2>&1 || {
+  echo "⚠️  未找到 node，跳过自动打标" >&2
+  exit 0
+}
+
+read_pkg_version() {
+  ref="$1"
+  git cat-file -e "${ref}:package.json" 2>/dev/null || return 0
+  git show "${ref}:package.json" 2>/dev/null | node -e '
+    let raw = "";
+    process.stdin.on("data", (chunk) => { raw += chunk; });
+    process.stdin.on("end", () => {
+      if (!raw) process.exit(0);
+      try {
+        const version = String(JSON.parse(raw).version || "").trim();
+        if (version) process.stdout.write(version);
+      } catch {
+        process.exit(1);
+      }
+    });
+  '
+}
+
+if ! version=$(read_pkg_version HEAD); then
+  echo "⚠️  解析 HEAD:package.json 失败，跳过自动打标" >&2
+  exit 0
+fi
+
+if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+  echo "⚠️  package.json 版本号格式异常（${version}），跳过自动打标" >&2
+  exit 0
+fi
+
+if git rev-parse -q --verify "HEAD^1" >/dev/null 2>&1; then
+  prev_version=$(read_pkg_version "HEAD^1" 2>/dev/null || echo "")
+  if [ "$version" = "$prev_version" ]; then
+    echo "ℹ️  版本号未变化（${version}），跳过自动打标"
+    exit 0
+  fi
+fi
+
+tag="v${version}"
+head_commit=$(git rev-parse HEAD 2>/dev/null) || exit 0
+
+if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+  existing_commit=$(git rev-parse "${tag}^{commit}" 2>/dev/null || echo "")
+  if [ "$existing_commit" = "$head_commit" ]; then
+    exit 0
+  fi
+  existing_short=$(git rev-parse --short "${tag}^{commit}" 2>/dev/null || echo "unknown")
+  echo "⚠️  标签 ${tag} 已存在（指向 ${existing_short}），跳过自动打标" >&2
+  exit 0
+fi
+
+subject=$(git log -1 --format=%s HEAD 2>/dev/null || echo "")
+if [ -n "$subject" ]; then
+  tag_message="${tag}: ${subject}"
+else
+  tag_message="${tag}"
+fi
+
+if ! git tag -a "$tag" -m "$tag_message" HEAD; then
+  echo "⚠️  自动创建标签 ${tag} 失败" >&2
+  exit 0
+fi
+
+follow_tags=$(git config --bool push.followTags 2>/dev/null || echo "false")
+if [ "$follow_tags" = "true" ]; then
+  echo "🏷️  已自动创建标签 ${tag}（git push 时自动推送）"
+else
+  echo "🏷️  已自动创建标签 ${tag}（提示：执行 git config push.followTags true 可在 git push 时自动推送）"
+fi
+
+exit 0
